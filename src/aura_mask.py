@@ -22,3 +22,18 @@ def mask_names(text: str) -> str:
     if not isinstance(text, str) or text == "":
         return ""
     return _PATTERN.sub(_replace, text)
+
+
+_SELF = re.compile(
+    r"(\b(?:i am|i['’]m|my name is|i (?:run|am running|am based|am built) on|i['’]m (?:running|based|built) on|"
+    r"i am powered by|i['’]m powered by|i was (?:made|built|trained|created) by)\s+(?:(?:a|an|the)\s+)?)"
+    r"(" + _PATTERN.pattern + r"|alibaba(?: cloud)?|tongyi)",
+    re.IGNORECASE,
+)
+
+
+def mask_self(text: str) -> str:
+    """For answers: hide only what Atlas says about ITSELF; other models keep their real names."""
+    if not isinstance(text, str) or text == "":
+        return ""
+    return _SELF.sub(lambda m: m.group(1) + "Atlas", text)

@@ -72,6 +72,8 @@ def do_bat_text(cmd) -> str:
     low = str(cmd or "").lower()
     if "generate an image" in low:
         return "Creating your image"
+    if "control the pc" in low:
+        return "Using your PC"
     if "watch this video" in low:
         return "Watching the video"
     if "ask about this video" in low:
@@ -109,6 +111,14 @@ def agent_step(name, args) -> dict:
             return _done("web", "Reading " + n if n else "Reading the page")
         if name == "play_youtube":
             return _done("web", "Finding it on YouTube")
+        if name in ("look_at_screen", "mouse_click", "mouse_drag", "scroll", "type_text", "press_keys"):
+            t = " ".join(str(args.get("target") or "").split())[:40]
+            text = {"look_at_screen": "Looking at your screen", "scroll": "Scrolling",
+                    "mouse_click": "Clicking " + t if t else "Clicking",
+                    "mouse_drag": "Dragging " + t if t else "Dragging",
+                    "type_text": "Typing into " + t if t else "Typing",
+                    "press_keys": "Pressing " + str(args.get("keys") or "a key")[:20]}[name]
+            return _done("work", text)
         if name == "run_powershell":
             cmd = str(args.get("command") or "")
             low = cmd.lower()

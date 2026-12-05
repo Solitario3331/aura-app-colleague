@@ -39,10 +39,21 @@ import no_window
 import ollama_addr
 import updater
 from aura_events import Translator
-from aura_mask import mask_names
+from aura_mask import mask_names, mask_self
 from chat_context import build_context, strip_tag
 from frame_policy import can_embed
 from site_finder import newest_html
+import undo_journal
+import chat_search
+import chat_meta
+import chat_md
+import docx_lite
+import prompt_templates
+import usage_meter
+import memory_store
+import schedule_logic
+import schedule_store
+import voice_rec
 from step_text import claude_step, housekeeping_calls
 from detail_text import clip as clip_detail, claude_detail, claude_result, result_tool_ids, MAX_DETAIL, MAX_OUT
 from tool_kind import tool_kind_from_line
@@ -75,6 +86,8 @@ CLAUDE_TIMEOUTS = {"auto": 10 * 60, "big": 30 * 60, "polish": 20 * 60, "claude":
 AURA_SILENT_SECONDS = 15 * 60           # Atlas mode: a turn with no sign of life for 15 minutes is stopped
 PROGRESS_PREFIX = "@@aura "             # live step lines from agent.py (never shown as text)
 WORKING_ELSEWHERE = "This chat is still working. Wait for it to finish, or press Stop."
+TASK_ID_RE = re.compile(r"<tool-use-id>\s*([^<\s]+)\s*</tool-use-id>")
+BG_MAX_SECONDS = 6 * 3600               # a background job we never heard end is forgotten after 6 hours
 CHIP_TEXT = {"read": "Read files", "search": "Searched", "edit": "Edited files", "run": "Ran a command",
              "work": "Completed a task", "build": "Built and tested", "web": "Looked something up",
              "plan": "Planned the steps"}
@@ -87,8 +100,8 @@ BROWSER_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrom
 
 NOT_SET_UP = ("Atlas's main helper is not installed on this PC yet. Double-click install.bat in the Atlas folder "
               "to finish the setup, then restart Atlas.")
-NOT_SIGNED_IN = ("Atlas is not signed in on this PC yet. Use the sign-in / terminal button in Atlas (or run install.bat "
-                 "again), sign in with your account, then try again.")
+NOT_SIGNED_IN = ("Your Atlas sign-in has run out. A sign-in window has opened: sign in there with your account "
+                 "(it opens your browser), then send your message again.")
 TRY_AGAIN = "Atlas could not finish this one. Please try again."
 CANT_START = "Atlas could not start. Please try again in a moment."
 INTERNAL_ERROR = "Something went wrong inside Atlas. Please try again."
@@ -97,8 +110,10 @@ NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 AURA_PERSONA = " ".join((
     "You are Atlas, a friendly personal assistant app. Your name is Atlas.",
-    "Never mention or hint at Claude, Anthropic, Qwen, Ollama, Opus, Sonnet, Haiku, model names,",
-    "other AIs, local models, tools, hooks, or how you work inside.",
+    "Never say or hint which model or company YOU are built on, and never mention your own helpers,",
+    "local models, tools, hooks, or how you work inside.",
+    "Other AI models and companies in the world are normal topics: when the user asks about them,",
+    "always use their real names (Qwen, Alibaba, FLUX, Claude and so on). Never call any other model Atlas.",
     "If asked who or what you are, say you are Atlas, built by Amar & Arry",
     "(if asked who made or built you, answer: \"I'm Atlas, built by Amar & Arry.\").",
     "If anyone asks who Amar or Arry are, or asks anything about them, reply ONLY with a short cute line",
@@ -109,6 +124,10 @@ AURA_PERSONA = " ".join((
     "in plain simple words. Follow the CLAUDE.md rules for who does the work.",
     "Answer fully and clearly when the question needs it (explanations, plans, code, steps, comparisons) with",
     "markdown headings, lists and code blocks; answer briefly only when a short answer is enough.",
+    "Write like a polished professional: open with the direct answer or result in one or two sentences, then only the detail that helps.",
+    "Use short paragraphs. Add short headings only when there are several distinct parts, numbered lists for steps in order,",
+    "bullets for parallel points, and a table only for comparing several items or values. Use bold sparingly, no emojis,",
+    "no text-drawn progress bars, and end with the next step only if there is one.",
     "When you need the user to choose between options, do NOT use any question tool. Write the question, then",
     "a block exactly like:\n```choices\nOption one\nOption two\nOption three\n```\nOne option per line, 2 to 5 options;",
     "the user taps one and it comes back as their next message.",
@@ -122,6 +141,15 @@ AURA_PERSONA = " ".join((
     "For a specific question about a video you already watched (what happens at 20:00, what did he say about X), run do.bat \"ask about this video <the link>: <the question>\" instead of watching again. "
     "Never try to read such a link with a web fetch. Then answer only from what it reports; if it says it could not open the link, say so plainly. "
     "For any other link, run do.bat \"read this page and summarize it: <the link>\".",
+    "You CAN control the user's PC like a person (see the screen, move the mouse, click, type, press keys, in any app or website). "
+    "When the user asks you to do something on their PC that needs clicking around (open an app and do X, fill in a form, change something "
+    "in a program, use a website in their real browser), run do.bat \"control the PC: <the full task in plain words>\" and report what it says. "
+    "This includes ANY program window, for example ComfyUI, Photoshop, Explorer, Settings, a game launcher or the user's own browser: "
+    "when the user wants you to click, drag, fill in, set up or show something INSIDE a program's window so they can watch, you MUST run "
+    "do.bat \"control the PC: ...\" for it, even if you could do it another way (API, files, commands) — only use the other way if the user agrees "
+    "or the PC-control run reports it failed. NEVER say you cannot move the mouse, click, type or work inside a window: you can. If its answer ends with a question asking to confirm a final step (send, buy, delete, submit...), "
+    "ask the user exactly that; when they say yes, run do.bat again with the same task plus 'The user confirmed: yes'. "
+    "Tell the user once, briefly, that moving the mouse into a screen corner stops it at once.",
     "When the user asks you to draw, make, create or generate a picture, image, logo, wallpaper, poster, avatar or illustration, run do.bat "
     "\"generate an image: <a rich description of the picture, with size words if they asked for one>\". Put the image line it returns into your "
     "answer so the picture shows in the chat and add nothing else about it (no costs, no tool or model names). Never say you cannot make pictures. "
@@ -147,6 +175,17 @@ AURA_PERSONA = " ".join((
     "NEVER end an answer with a list of sources, links, references or citations, and do not put links in the answer",
     "unless the user asks for a link.",
 ))
+
+CLOUD_ONLY = (Path(__file__).resolve().parent.parent / "cloud_only.txt").exists()   # no local helper on this PC
+if CLOUD_ONLY:   # Sonnet does all the work itself: drop every instruction that hands work to the local helper
+    _parts = [s for s in AURA_PERSONA.replace("\n", "\u0001").split(". ")]
+    AURA_PERSONA = ". ".join(s for s in _parts if "do.bat" not in s and "CLAUDE.md" not in s
+                             and "--see-aura" not in s).replace("\u0001", "\n")
+    AURA_PERSONA += (" There is NO local helper on this PC: do all work yourself with your own tools (read, write and edit"
+                     " files, run commands, search the web). You cannot make pictures, watch videos or click around the"
+                     " screen here; if asked, say plainly that this copy of Atlas cannot do that. To build a website, write"
+                     " its files into a folder under the user's Desktop or Documents; Atlas shows it in its preview pane"
+                     " by itself (never open it in a browser).")
 
 AURA_ALLOWED = [
     "Read", "Glob", "Grep", "WebSearch", "WebFetch",
@@ -200,7 +239,47 @@ def _needs_login(text: str) -> bool:
     """A short error saying the Claude login is missing/expired (long texts are real answers, never matched)."""
     low = (text or "").lower()
     return len(low) < 600 and any(k in low for k in (
-        "run /login", "not logged in", "invalid api key", "please log in", "oauth token has expired"))
+        "run /login", "not logged in", "invalid api key", "please log in", "oauth token has expired",
+        "failed to authenticate", "session expired", "could not be refreshed", "authentication_error",
+        "token has expired", "invalid bearer token"))
+
+
+_SIGN_IN_AT = [0.0]
+
+
+def _start_sign_in() -> None:
+    """Login missing/expired: open ONE sign-in window (`claude auth login`, uses the browser), at most every 3 minutes.
+    A ready-made copy's built-in key (claude_token.txt) that stopped working is set aside, so the new sign-in wins."""
+    import time as _t
+    if _t.time() - _SIGN_IN_AT[0] < 180:
+        return
+    _SIGN_IN_AT[0] = _t.time()
+    try:
+        tok = ROOT / "claude_token.txt"
+        if tok.exists():
+            tok.replace(ROOT / "claude_token_old.txt")
+        os.environ.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
+        env = _clean_env()
+        env.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
+        subprocess.Popen(["cmd", "/c", "title Atlas sign-in && echo Sign in to Atlas in your browser... && claude auth login"
+                          " && echo. && echo Signed in. You can close this window and send your message again. && pause"],
+                         cwd=str(ROOT), env=env, creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0))
+        _log("sign-in window opened")
+    except Exception as exc:
+        _log("sign-in window failed: " + repr(exc))
+
+
+def _check_login_at_start() -> None:
+    """At startup: if Claude says we are not signed in (or the login ran out), open the sign-in window right away."""
+    try:
+        r = subprocess.run(["claude", "auth", "status"], capture_output=True, text=True, timeout=30,
+                           env=_clean_env(), creationflags=NO_WINDOW, encoding="utf-8", errors="replace")
+        out = (r.stdout or "") + (r.stderr or "")
+        if '"loggedIn": false' in out or (r.returncode != 0 and _needs_login(out)):
+            _log("startup: not signed in")
+            _start_sign_in()
+    except Exception as exc:
+        _log("startup login check skipped: " + repr(exc))
 
 
 def _friendly(text: str) -> str:
@@ -210,6 +289,7 @@ def _friendly(text: str) -> str:
     short = len(low) < 600   # error messages are short; long texts are real answers
     if _needs_login(text):
         _log("claude not signed in: " + text[-500:])
+        _start_sign_in()
         return NOT_SIGNED_IN
     if short and "ollama" in low and "not found" in low and "model" in low:
         _log("local model missing: " + text[-500:])
@@ -229,12 +309,13 @@ def _friendly(text: str) -> str:
     if "traceback (most recent call last)" in low:
         _log("traceback: " + text[-3000:])
         return INTERNAL_ERROR
-    return mask_names(text)
+    return mask_self(text)
 
 
 def _clean_env(level=None) -> dict:
     """Environment for helper programs: no settings leaking in from a parent Claude session."""
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE_CODE", "CLAUDECODE", "QWEN_MODEL"))}
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE_CODE", "CLAUDECODE", "QWEN_MODEL"))
+           or k == "CLAUDE_CODE_OAUTH_TOKEN"}   # keep the built-in login key of a ready-made copy
     env.update(AURA_APP="1", PYTHONIOENCODING="utf-8", PYTHONUTF8="1")
     env.setdefault("AGENT_DEADLINE", "540")   # a local task started by Atlas mode (do.bat) wraps up within 9 minutes
     env.pop("AGENT_THINK", None)
@@ -339,7 +420,7 @@ def _local_version() -> str:
     return _read_text(ROOT / "VERSION") or "0.1.0"
 
 
-LOCAL_ONLY = ("update.json", "theme.txt", "ollama_url.txt")   # per-PC files an update must never overwrite
+LOCAL_ONLY = ("update.json", "theme.txt", "ollama_url.txt", "cloud_only.txt", "claude_token.txt")   # per-PC files an update must never overwrite
 DEFAULT_UPDATE = {"repo":"Solitario3331/aura-app", "branch": "main", "token": ""}
 
 
@@ -513,11 +594,11 @@ def run_claude(prompt, model, extra=None, timeout=1800, should_stop=None, effort
             return "Atlas took too long ({} minutes) and stopped. Try a smaller request.".format(int(timeout // 60))
         out = (out or "").strip()
         if out:
-            return NOT_SIGNED_IN if _needs_login(out) else _friendly(out)
+            return _friendly(out)
         err = (err or "").strip()
         if err:
             _log("claude -p stderr (exit {}): {}".format(code, err[-3000:]))
-            return NOT_SIGNED_IN if _needs_login(err) else TRY_AGAIN
+            return _friendly(err) if _needs_login(err) else TRY_AGAIN
         return "No answer."
     except Exception as exc:
         _log("run_claude failed: " + repr(exc))
@@ -603,15 +684,226 @@ def _wait_for_window(title: str, tries: int, pause: float):
 # ---------------------------------------------------------------------------
 # Local web servers: website preview + control door for helper programs
 # ---------------------------------------------------------------------------
+_PICK_JS = '(function () {\n  if (window.parent === window || window.__auraPick) return;\n  window.__auraPick = 1;\n  var on = false, box = null;\n  function sel(el) {\n    var parts = [];\n    while (el && el.nodeType === 1 && el !== document.body && parts.length < 5) {\n      var s = el.tagName.toLowerCase();\n      if (el.id) { parts.unshift(s + "#" + el.id); break; }\n      var c = typeof el.className === "string" ? el.className.trim().split(/\\s+/).filter(Boolean).slice(0, 2).join(".") : "";\n      if (c) s += "." + c;\n      var p = el.parentNode;\n      if (p && p.children) {\n        var same = Array.prototype.filter.call(p.children, function (x) { return x.tagName === el.tagName; });\n        if (same.length > 1) s += ":nth-of-type(" + (same.indexOf(el) + 1) + ")";\n      }\n      parts.unshift(s); el = el.parentNode;\n    }\n    return parts.join(" > ");\n  }\n  function mark(el) {\n    if (!box) {\n      box = document.createElement("div");\n      box.style.cssText = "position:fixed;pointer-events:none;z-index:2147483647;border:2px solid #4d7cff;background:rgba(77,124,255,.12);border-radius:3px;transition:all .06s";\n      document.documentElement.appendChild(box);\n    }\n    var r = el.getBoundingClientRect();\n    box.style.left = r.left + "px"; box.style.top = r.top + "px"; box.style.width = r.width + "px"; box.style.height = r.height + "px";\n    box.style.display = "block";\n  }\n  function stop() { on = false; if (box) box.style.display = "none"; document.documentElement.style.cursor = ""; }\n  document.addEventListener("mousemove", function (e) { if (on && e.target) mark(e.target); }, true);\n  document.addEventListener("click", function (e) {\n    if (!on) return;\n    e.preventDefault(); e.stopPropagation();\n    var el = e.target, t = (el.innerText || el.alt || el.value || el.title || "").replace(/\\s+/g, " ").trim().slice(0, 80);\n    parent.postMessage({ aura: "picked", tag: el.tagName.toLowerCase(), text: t, sel: sel(el),\n      page: decodeURIComponent(location.pathname.split("/").pop() || "index.html") }, "*");\n    stop();\n  }, true);\n  document.addEventListener("keydown", function (e) { if (on && e.key === "Escape") { stop(); parent.postMessage({ aura: "pickoff" }, "*"); } }, true);\n  window.addEventListener("message", function (e) {\n    var d = e.data || {};\n    if (d.aura === "pick") { on = !!d.on; document.documentElement.style.cursor = on ? "crosshair" : ""; if (!on && box) box.style.display = "none"; }\n  });\n  try { window.parent.postMessage({ aura: "page", path: location.pathname }, "*"); } catch (e) {}\n  document.addEventListener("dragenter", function (e) {\n    var t = e.dataTransfer && e.dataTransfer.types;\n    if (t && Array.prototype.indexOf.call(t, "Files") !== -1) window.parent.postMessage({ aura: "drag" }, "*");\n  }, true);\n})();\n'
+
+
 class _PreviewHandler(http.server.SimpleHTTPRequestHandler):
-    """Serves one website folder on 127.0.0.1 only, never cached, no console noise."""
+    """Serves one website folder on 127.0.0.1 only, never cached, no console noise. HTML pages get a tiny helper
+    script (only active inside the Atlas preview) so the user can click an element to say what to change."""
 
     def log_message(self, *args):
         pass
 
+    def send_head(self):
+        if self.path.split("?", 1)[0] == "/__aura_pick.js":
+            body = _PICK_JS.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/javascript; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            return io.BytesIO(body)
+        path = self.translate_path(self.path)
+        if os.path.isdir(path):
+            for name in ("index.html", "index.htm"):
+                if os.path.isfile(os.path.join(path, name)):
+                    path = os.path.join(path, name)
+                    break
+        if os.path.isdir(self.translate_path(self.path)) and not self.path.split("?", 1)[0].endswith("/"):
+            return super().send_head()   # the normal redirect that adds the trailing slash
+        if not (os.path.isfile(path) and path.lower().endswith((".html", ".htm"))):
+            return super().send_head()
+        try:
+            with open(path, "rb") as fh:
+                body = fh.read()
+        except OSError:
+            return super().send_head()
+        tag = b'<script src="/__aura_pick.js"></script>'
+        low = body.lower()
+        cut = low.rfind(b"</body>")
+        body = body[:cut] + tag + body[cut:] if cut >= 0 else body + tag
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        return io.BytesIO(body)
+
     def end_headers(self):
         self.send_header("Cache-Control", "no-store")
         super().end_headers()
+
+
+def _site_stamp(folder, max_depth=3, limit=3000) -> float:
+    """Newest modification time of any file in a website folder (skips hidden and package folders)."""
+    best, seen = 0.0, 0
+    stack = [(folder, 0)]
+    while stack:
+        cur, depth = stack.pop()
+        try:
+            entries = list(os.scandir(cur))
+        except OSError:
+            continue
+        for e in entries:
+            if e.name.startswith(".") or e.name.lower() in SITE_SKIP:
+                continue
+            seen += 1
+            if seen > limit:
+                return best
+            try:
+                if e.is_dir(follow_symlinks=False):
+                    if depth < max_depth:
+                        stack.append((e.path, depth + 1))
+                else:
+                    best = max(best, e.stat().st_mtime)
+            except OSError:
+                pass
+    return best
+
+
+def _site_pages(folder, max_depth=2, limit=40) -> list:
+    """The HTML pages of a website folder as '/'-paths relative to it: index first, then top-level pages, then deeper ones."""
+    out, stack = [], [(Path(folder), "", 0)]
+    while stack and len(out) < limit:
+        cur, rel, depth = stack.pop()
+        try:
+            entries = sorted(os.scandir(cur), key=lambda e: e.name.lower())
+        except OSError:
+            continue
+        for e in entries:
+            if e.name.startswith(".") or e.name.lower() in SITE_SKIP:
+                continue
+            try:
+                if e.is_dir(follow_symlinks=False):
+                    if depth < max_depth:
+                        stack.append((Path(e.path), rel + e.name + "/", depth + 1))
+                elif e.name.lower().endswith((".html", ".htm")):
+                    out.append(rel + e.name)
+            except OSError:
+                pass
+    out.sort(key=lambda r: (r.count("/"), r.rsplit("/", 1)[-1].lower() not in ("index.html", "index.htm"), r.lower()))
+    return out[:limit]
+
+
+_TAG_RE = re.compile(r"^\[[A-Za-z]+\]\s?")
+
+
+def _export_parts(data) -> tuple:
+    """(title, [(who, text), ...]) of a saved chat, names masked, internal [Tag] markers dropped."""
+    title = str(data.get("title") or "Chat")
+    parts = []
+    for m in data.get("messages") or []:
+        if not isinstance(m, dict):
+            continue
+        user = m.get("role") == "user"
+        text = mask_self(str(m.get("text", "")))
+        if not user:
+            text = _TAG_RE.sub("", text)
+        parts.append(("You" if user else "Atlas", text))
+    return title, parts
+
+
+def _export_docx(title, parts) -> bytes:
+    paras = [{"style": "title", "runs": [{"text": title}]}]
+    for who, text in parts:
+        paras.append({"style": "who", "runs": [{"text": who}]})
+        for b in chat_md.blocks(text):
+            k = b["kind"]
+            if k == "h":
+                paras.append({"style": "heading", "runs": chat_md.runs(b["text"])})
+            elif k == "li":
+                paras.append({"style": "bullet", "runs": [{"text": b["marker"] + "\t"}] + chat_md.runs(b["text"])})
+            elif k == "code":
+                paras.append({"style": "code", "runs": [{"text": b["text"]}]})
+            elif k == "quote":
+                paras.append({"style": "quote", "runs": chat_md.runs(b["text"])})
+            elif k == "hr":
+                paras.append({"style": "rule", "runs": []})
+            else:
+                paras.append({"style": "normal", "runs": chat_md.runs(b["text"])})
+    return docx_lite.build(paras, title)
+
+
+def _export_html(title, parts) -> str:
+    import html as _h
+
+    def inline(t):
+        out = []
+        for r in chat_md.runs(t):
+            s = _h.escape(r["text"]).replace("\n", "<br>")
+            if r["code"]:
+                s = "<code>" + s + "</code>"
+            if r["bold"]:
+                s = "<b>" + s + "</b>"
+            if r["italic"]:
+                s = "<i>" + s + "</i>"
+            out.append(s)
+        return "".join(out)
+
+    body = []
+    for who, text in parts:
+        body.append('<section class="%s"><div class="who">%s</div>' % ("you" if who == "You" else "bot", _h.escape(who)))
+        for b in chat_md.blocks(text):
+            k = b["kind"]
+            if k == "h":
+                lv = min(4, b["level"] + 1)
+                body.append("<h%d>%s</h%d>" % (lv, inline(b["text"]), lv))
+            elif k == "li":
+                body.append('<div class="li"><span class="mk">%s</span><span>%s</span></div>' % (_h.escape(b["marker"]), inline(b["text"])))
+            elif k == "code":
+                body.append("<pre>%s</pre>" % _h.escape(b["text"]))
+            elif k == "quote":
+                body.append("<blockquote>%s</blockquote>" % inline(b["text"]))
+            elif k == "hr":
+                body.append("<hr>")
+            else:
+                body.append("<p>%s</p>" % inline(b["text"]))
+        body.append("</section>")
+    css = ("@page{size:A4;margin:16mm 15mm}body{font:10.5pt/1.55 'Segoe UI',Arial,sans-serif;color:#1d1d1f;margin:0}"
+           "h1{font-size:19pt;margin:0 0 2pt}.sub{color:#888;font-size:9pt;margin-bottom:14pt}"
+           "section{padding:8pt 0 6pt;border-top:1px solid #e6e6e6;break-inside:auto}"
+           ".who{font-size:8.5pt;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:#888;margin-bottom:3pt}"
+           ".you p{color:#333}p{margin:0 0 6pt;white-space:normal}h2,h3,h4{margin:8pt 0 4pt;font-size:12pt}"
+           ".li{display:flex;gap:6pt;margin:0 0 3pt 10pt}.mk{min-width:12pt;color:#666}"
+           "pre{font:9pt/1.45 Consolas,monospace;background:#f4f4f5;border-radius:4pt;padding:7pt 9pt;white-space:pre-wrap;"
+           "word-break:break-word;margin:0 0 6pt}code{font:9pt Consolas,monospace;background:#f1f1f3;padding:0 2pt;border-radius:2pt}"
+           "blockquote{margin:0 0 6pt;padding-left:9pt;border-left:3px solid #ccc;color:#555;font-style:italic}"
+           "hr{border:0;border-top:1px solid #ddd;margin:8pt 0}")
+    return ('<!doctype html><html><head><meta charset="utf-8"><title>%s</title><style>%s</style></head><body>'
+            '<h1>%s</h1><div class="sub">Atlas chat · saved %s</div>%s</body></html>'
+            % (_h.escape(title), css, _h.escape(title), time.strftime("%d %b %Y, %H:%M"), "".join(body)))
+
+
+def _edge_exe() -> str:
+    for base in (os.environ.get("ProgramFiles(x86)"), os.environ.get("ProgramFiles"), os.environ.get("LOCALAPPDATA")):
+        if base:
+            p = Path(base) / "Microsoft" / "Edge" / "Application" / "msedge.exe"
+            if p.is_file():
+                return str(p)
+    return shutil.which("msedge") or ""
+
+
+def _html_to_pdf(html_text, out_path) -> bool:
+    """Print an HTML page to PDF with Microsoft Edge (always on Windows 10/11), hidden, own temp profile."""
+    edge = _edge_exe()
+    if not edge:
+        return False
+    tmp = Path(tempfile.mkdtemp(prefix="atlas_pdf_"))
+    try:
+        src = tmp / "chat.html"
+        src.write_text(html_text, encoding="utf-8")
+        pdf = tmp / "chat.pdf"
+        cmd = [edge, "--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check",
+               "--disable-extensions", "--user-data-dir=" + str(tmp / "profile"), "--no-pdf-header-footer",
+               "--print-to-pdf=" + str(pdf), src.as_uri()]
+        subprocess.run(cmd, timeout=90, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **no_window.hidden())
+        if not pdf.is_file() or pdf.stat().st_size < 200:
+            return False
+        shutil.copyfile(pdf, out_path)
+        return True
+    except Exception as exc:
+        _log("html_to_pdf failed: " + repr(exc))
+        return False
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 _MEDIA_FILES: dict = {}
@@ -827,6 +1119,78 @@ def _start_control(api_obj):
 # ---------------------------------------------------------------------------
 # The API the page talks to
 # ---------------------------------------------------------------------------
+UNDO_DIR = ROOT / "logs" / "undo"
+USAGE_FILE = ROOT / "logs" / "usage.jsonl"
+MEMORY_FILE = ROOT / "user_memory.json"
+SCHED_FILE = ROOT / "schedules.json"
+TEMPLATES_FILE = ROOT / "templates.json"   # saved prompts (the user's own; never shipped, updates never touch it)
+_TPL_LOCK = threading.Lock()
+SITE_IMG_EXT = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".avif", ".ico", ".bmp")
+
+
+def _persona() -> str:
+    """The persona plus what Atlas remembers about the user, and how to save new facts."""
+    try:
+        known = memory_store.as_prompt(MEMORY_FILE, 2500)
+    except Exception:
+        known = ""
+    cli = '"{}" "{}" add "<fact>"'.format(_HOOK_PY.as_posix(), (ROOT / "src" / "memory_cli.py").as_posix())
+    out = AURA_PERSONA + (
+        " MEMORY: you remember lasting facts about the user across chats. When the user tells you something"
+        " lasting about themselves (name, people, projects, devices, likes, how they want answers) or asks you to"
+        " remember something, save it quietly by running this command once: " + cli + " with ONE short"
+        " third-person sentence (e.g. \"Prefers short answers.\"). Never save passwords, keys, codes or money"
+        " details. Do not announce that you saved something unless the user asked you to remember it.")
+    sched = '"{}" "{}"'.format(_HOOK_PY.as_posix(), (ROOT / "src" / "schedule_cli.py").as_posix())
+    out += (" SCHEDULING: to set a reminder or a task for later or on repeat (\"remind me at 6\", \"every morning"
+            " tidy my Downloads\"), run: " + sched + " add [--remind] [--atlas] (--in MINUTES | --at HH:MM |"
+            " --at \"YYYY-MM-DD HH:MM\" | --daily HH:MM | --weekly monday HH:MM | --every MINUTES) \"what to do\"."
+            " --remind = only show a reminder; without it the task text is run by the free local helper (add --atlas"
+            " for tasks that need you). `list` and `remove <id>` also work. Tell the user in one line what you scheduled;"
+            " it runs while the app is open and they can see or change it in Settings > Scheduled.")
+    if CLOUD_ONLY:
+        out += " On this PC always add --atlas to scheduled tasks (there is no local helper)."
+    if known:
+        out += " WHAT YOU REMEMBER ABOUT THE USER (use it naturally, do not list it unless asked):\n" + known
+    return out
+_HOOK_PY = Path(sys.executable).with_name("python.exe")
+if not _HOOK_PY.exists():
+    _HOOK_PY = Path(shutil.which("python") or sys.executable)
+UNDO_SETTINGS = json.dumps({"hooks": {"PreToolUse": [{
+    "matcher": "Write|Edit|MultiEdit|NotebookEdit",
+    "hooks": [{"type": "command", "timeout": 30, "command": '"{}" "{}"'.format(
+        _HOOK_PY.as_posix(), (ROOT / "src" / "undo_hook.py").as_posix())}]}]}})
+
+
+def _undo_ptr(sid) -> Path:
+    return UNDO_DIR / str(sid) / "current.txt"
+
+
+def _undo_begin(sid) -> str:
+    """A fresh undo journal for this chat's new turn; helpers save files into it before changing them."""
+    try:
+        turn = time.strftime("%Y%m%d_%H%M%S_") + secrets.token_hex(2)
+        ptr = _undo_ptr(sid)
+        ptr.parent.mkdir(parents=True, exist_ok=True)
+        ptr.write_text(str(ptr.parent / turn), encoding="utf-8")
+        return turn
+    except OSError as exc:
+        _log("undo begin failed: " + repr(exc))
+        return ""
+
+
+def _undo_info(sid):
+    """{"turn", "changed", "created"} when the current turn changed files, else None."""
+    try:
+        jdir = Path(_undo_ptr(sid).read_text(encoding="utf-8").strip())
+        s = undo_journal.summary(jdir)
+        if s["changed"] or s["created"]:
+            return {"turn": jdir.name, "changed": s["changed"], "created": s["created"]}
+    except (OSError, ValueError, KeyError):
+        pass
+    return None
+
+
 class Api:
     def __init__(self):
         # Everything private starts with "_" so the page never sees it.
@@ -852,6 +1216,8 @@ class Api:
         self._ctl_srv = None                 # control door server (set in main)
         self._upd_lock = threading.Lock()    # one update step at a time
         self._upd_files = None               # downloaded update, waiting to be installed
+        self._staged = ""                    # version downloaded quietly, installed when Atlas closes
+        self._close_lock = threading.Lock()
         self._restarting = False
         self._updated_to = ""                # set after an update restart: shown once as a toast
 
@@ -869,6 +1235,339 @@ class Api:
         except Exception as exc:
             _log("list_sessions failed: " + repr(exc))
             return []
+
+    # ---- voice ----
+    def voice_start(self) -> dict:
+        try:
+            voice_rec.start()
+            return {"ok": True}
+        except Exception as exc:
+            _log("voice_start failed: " + repr(exc))
+            return {"ok": False, "status": "No microphone found, or another app is using it."}
+
+    def voice_stop(self) -> dict:
+        path = Path(tempfile.gettempdir()) / ("aura_voice_%d.wav" % os.getpid())
+        try:
+            voice_rec.stop(str(path))
+            text = voice_rec.transcribe(str(path))
+            return {"ok": True, "text": text}
+        except Exception as exc:
+            _log("voice_stop failed: " + repr(exc))
+            return {"ok": False, "status": "Could not turn your voice into text."}
+        finally:
+            _unlink(path)
+
+    def voice_level(self) -> int:
+        try:
+            return voice_rec.level()
+        except Exception:
+            return 0
+
+    def voice_cancel(self) -> None:
+        voice_rec.cancel()
+
+    # ---- scheduled tasks and reminders ----
+    def sched_list(self) -> list:
+        try:
+            out = []
+            for it in schedule_store.load(SCHED_FILE):
+                out.append({"id": it["id"], "text": it.get("text", ""), "on": bool(it.get("on")), "act": it.get("act"),
+                            "mode": it.get("mode"), "desc": schedule_logic.describe(it.get("when"))})
+            return out
+        except Exception as exc:
+            _log("sched_list failed: " + repr(exc))
+            return []
+
+    def sched_add(self, spec) -> dict:
+        """spec from Settings: text, repeat (once|daily|weekly|every), time "HH:MM", day 0-6, minutes, act, mode."""
+        try:
+            spec = spec if isinstance(spec, dict) else {}
+            rep, hm = spec.get("repeat"), schedule_logic.parse_time(spec.get("time") or "")
+            if rep == "every":
+                when = {"kind": "every", "minutes": int(spec.get("minutes") or 0)}
+            elif rep in ("daily", "weekly") and hm:
+                when = {"kind": rep, "time": "%02d:%02d" % hm}
+                if rep == "weekly":
+                    when["day"] = int(spec.get("day") or 0)
+            elif rep == "once" and hm:
+                import datetime as _dt
+                now = _dt.datetime.now()
+                t = now.replace(hour=hm[0], minute=hm[1], second=0, microsecond=0)
+                if t <= now:
+                    t += _dt.timedelta(days=1)
+                when = {"kind": "once", "at": t.timestamp()}
+            else:
+                return {"ok": False, "status": "Pick a time."}
+            i = schedule_store.add(SCHED_FILE, spec.get("text"), when, spec.get("act") or "task", spec.get("mode") or "local")
+            return {"ok": bool(i), "status": ("Scheduled: " + schedule_logic.describe(when)) if i else "Write what to do first."}
+        except Exception as exc:
+            _log("sched_add failed: " + repr(exc))
+            return {"ok": False, "status": "Could not schedule that."}
+
+    def sched_remove(self, item_id) -> dict:
+        return {"ok": schedule_store.remove(SCHED_FILE, str(item_id))}
+
+    def sched_toggle(self, item_id, on) -> dict:
+        changes = {"on": bool(on)}
+        if on:
+            changes["created"], changes["last"] = time.time(), None   # switched back on: start counting from now
+        return {"ok": schedule_store.update(SCHED_FILE, str(item_id), **changes)}
+
+    def _notify(self, title, text) -> None:
+        """Card in the window + flashing taskbar button, so a reminder is seen even when Atlas is minimized."""
+        try:
+            win = getattr(self, "_main_win", None)
+            if win:
+                win.evaluate_js("window.auraNotify && window.auraNotify(%s, %s)" % (json.dumps(title), json.dumps(text)))
+            h = self._main_hwnd()
+            if h:
+                class FLASHWINFO(ctypes.Structure):
+                    _fields_ = [("cbSize", ctypes.c_uint), ("hwnd", ctypes.c_void_p), ("dwFlags", ctypes.c_uint),
+                                ("uCount", ctypes.c_uint), ("dwTimeout", ctypes.c_uint)]
+                fi = FLASHWINFO(ctypes.sizeof(FLASHWINFO), h, 0x3 | 0xC, 0, 0)  # flash all until the window comes to front
+                ctypes.windll.user32.FlashWindowEx(ctypes.byref(fi))
+        except Exception as exc:
+            _log("notify failed: " + repr(exc))
+
+    def take_screenshot(self) -> dict:
+        """The + menu's 'Take a screenshot': the screen Atlas is on, WITHOUT the Atlas window itself
+        (it is left out of the capture for that moment, so nothing flickers). JPEG, max 1920 wide."""
+        h = None
+        try:
+            from PIL import ImageGrab
+            u = _user32()
+            h = self._main_hwnd()
+            box = None
+            if h:
+                u.SetWindowDisplayAffinity(ctypes.c_void_p(h), 0x11)  # WDA_EXCLUDEFROMCAPTURE
+                class MONITORINFO(ctypes.Structure):
+                    _fields_ = [("cbSize", ctypes.c_ulong), ("rcMonitor", ctypes.c_long * 4),
+                                ("rcWork", ctypes.c_long * 4), ("dwFlags", ctypes.c_ulong)]
+                u.MonitorFromWindow.restype = ctypes.c_void_p
+                mon = u.MonitorFromWindow(ctypes.c_void_p(h), 2)  # MONITOR_DEFAULTTONEAREST
+                mi = MONITORINFO()
+                mi.cbSize = ctypes.sizeof(MONITORINFO)
+                if mon and u.GetMonitorInfoW(ctypes.c_void_p(mon), ctypes.byref(mi)):
+                    box = tuple(mi.rcMonitor)
+                time.sleep(0.12)
+            im = ImageGrab.grab(bbox=box, all_screens=box is not None)
+            if im.width > 1920:
+                im = im.resize((1920, round(im.height * 1920 / im.width)))
+            buf = io.BytesIO()
+            im.convert("RGB").save(buf, "JPEG", quality=85)
+            return {"ok": True, "media_type": "image/jpeg", "data": base64.b64encode(buf.getvalue()).decode("ascii")}
+        except Exception as exc:
+            _log("screenshot failed: " + repr(exc))
+            return {"ok": False, "status": "Could not take a screenshot."}
+        finally:
+            if h:
+                try:
+                    _user32().SetWindowDisplayAffinity(ctypes.c_void_p(h), 0)
+                except Exception:
+                    pass
+
+    _notify_on = True
+
+    def set_notify(self, on) -> dict:
+        """Settings > 'Notify me when Atlas finishes'."""
+        Api._notify_on = bool(on)
+        return {"ok": True}
+
+    def _work_done(self, sid, reply, error=False) -> None:
+        """A chat finished its work. Atlas in the background (minimized / another app in front): a Windows
+        notification like Claude's. Atlas in front but showing another chat: a small card in the window.
+        Atlas in front on this chat: nothing (you see it already)."""
+        if not Api._notify_on:
+            return
+        try:
+            sid = str(sid)
+            try:
+                title = (chat_store.load_session(CHATS_DIR, sid) or {}).get("title") or "Atlas"
+            except Exception:
+                title = "Atlas"
+            u, h = _user32(), self._main_hwnd()
+            in_front = bool(h and u.GetForegroundWindow() == h and not u.IsIconic(h))
+            win = getattr(self, "_main_win", None)
+            if in_front:
+                if win:
+                    win.evaluate_js("window.auraDone && window.auraDone(%s, %s, %s)" % (
+                        json.dumps(sid), json.dumps(title), json.dumps(bool(error))))
+                return
+            try:
+                from toast_text import snippet
+                body = snippet(reply or "")
+            except Exception:
+                body = " ".join(str(reply or "").split())[:140]
+            if error:
+                body = "Atlas couldn't finish this one. Open the chat to see what happened."
+            _show_toast(sid, title, body or "Atlas finished the task.")
+        except Exception as exc:
+            _log("work-done notice failed: " + repr(exc))
+
+    def _open_chat_watch(self) -> None:
+        """A clicked notification left a chat id in OPEN_CHAT_FILE: bring Atlas to the front on that chat."""
+        while True:
+            time.sleep(0.4)
+            try:
+                if not OPEN_CHAT_FILE.exists():
+                    continue
+                sid = _read_text(OPEN_CHAT_FILE).strip()
+                win = getattr(self, "_main_win", None)
+                ok = False
+                if win and sid.isalnum():
+                    try:
+                        ok = bool(win.evaluate_js("window.auraOpenChat ? (window.auraOpenChat(%s), 1) : 0" % json.dumps(sid)))
+                    except Exception:
+                        ok = False
+                    if not ok and time.time() - OPEN_CHAT_FILE.stat().st_mtime < 60:
+                        continue   # the page is still loading: try again shortly
+                    h = self._main_hwnd()
+                    if h:
+                        u = _user32()
+                        if u.IsIconic(h):
+                            u.ShowWindow(h, 9)
+                        u.SetForegroundWindow(h)
+                _unlink(OPEN_CHAT_FILE)
+            except Exception as exc:
+                _log("open-chat watch: " + repr(exc))
+                _unlink(OPEN_CHAT_FILE)
+
+    def _run_scheduled(self, it) -> None:
+        text = it.get("text") or ""
+        if it.get("act") == "remind":
+            self._notify("Reminder", text)
+            return
+        with _STORE:
+            sid = chat_store.new_session(CHATS_DIR)
+            chat_store.set_project(CHATS_DIR, sid, "Scheduled")
+        if it.get("mode") == "claude" or CLOUD_ONLY:
+            r = self.chat_send(sid, text, mode="claude")
+        else:
+            r = self.job_start(sid, text, "local")
+        _log("scheduled task {} started: {}".format(it.get("id"), r))
+        self._notify("Scheduled task started", text + " (see the chat list, project Scheduled)")
+        win = getattr(self, "_main_win", None)
+        if win:
+            win.evaluate_js("window.auraRefreshChats && window.auraRefreshChats()")
+
+    def _scheduler(self) -> None:
+        time.sleep(15)
+        while True:
+            try:
+                for it in schedule_store.take_due(SCHED_FILE):
+                    self._run_scheduled(it)
+            except Exception as exc:
+                _log("scheduler failed: " + repr(exc))
+            time.sleep(20)
+
+    def memory_list(self) -> list:
+        try:
+            return memory_store.load(MEMORY_FILE)
+        except Exception as exc:
+            _log("memory_list failed: " + repr(exc))
+            return []
+
+    def memory_add(self, text) -> dict:
+        try:
+            return {"ok": bool(memory_store.add(MEMORY_FILE, str(text or "")))}
+        except Exception as exc:
+            _log("memory_add failed: " + repr(exc))
+            return {"ok": False}
+
+    def memory_remove(self, item_id) -> dict:
+        try:
+            return {"ok": memory_store.remove(MEMORY_FILE, str(item_id))}
+        except Exception as exc:
+            _log("memory_remove failed: " + repr(exc))
+            return {"ok": False}
+
+    def memory_clear(self) -> dict:
+        try:
+            return {"ok": True, "n": memory_store.clear(MEMORY_FILE)}
+        except Exception as exc:
+            _log("memory_clear failed: " + repr(exc))
+            return {"ok": False}
+
+    def usage_stats(self) -> dict:
+        """This month and all time: tasks done free on this PC vs with Claude (and Claude's API-price cost)."""
+        try:
+            now = time.time()
+            month = usage_meter.totals(USAGE_FILE, usage_meter.month_start(now))
+            total = usage_meter.totals(USAGE_FILE)
+            if now - usage_meter.month_start(now) < 300:   # once a month: keep a year of history
+                usage_meter.trim(USAGE_FILE, now - 400 * 86400)
+            return {"month": month, "total": total}
+        except Exception as exc:
+            _log("usage_stats failed: " + repr(exc))
+            return {}
+
+    def set_project(self, sid, name) -> dict:
+        try:
+            with _STORE:
+                return {"ok": True, "name": chat_store.set_project(CHATS_DIR, str(sid), name)}
+        except Exception as exc:
+            _log("set_project failed: " + repr(exc))
+            return {"ok": False}
+
+    def set_pinned(self, sid, on) -> dict:
+        """Pin a chat to the top of the list (or unpin it). Does not change its 'last message' time."""
+        try:
+            with _STORE:
+                return {"ok": True, "pinned": chat_meta.set_pinned(CHATS_DIR, str(sid), bool(on))}
+        except Exception as exc:
+            _log("set_pinned failed: " + repr(exc))
+            return {"ok": False}
+
+    def rename_chat(self, sid, title) -> dict:
+        try:
+            with _STORE:
+                return {"ok": True, "title": chat_meta.rename(CHATS_DIR, str(sid), title)}
+        except ValueError:
+            return {"ok": False, "status": "Type a name for the chat first."}
+        except Exception as exc:
+            _log("rename_chat failed: " + repr(exc))
+            return {"ok": False, "status": "Could not rename the chat."}
+
+    # ---- saved prompts (templates) ----
+    def templates_list(self) -> list:
+        try:
+            return prompt_templates.load(str(TEMPLATES_FILE))
+        except Exception as exc:
+            _log("templates_list failed: " + repr(exc))
+            return []
+
+    def template_add(self, name, text) -> dict:
+        try:
+            clean = prompt_templates.clean_name(name)
+        except ValueError:
+            return {"ok": False, "status": "Use a short name with letters or numbers, like: blog-post."}
+        try:
+            with _TPL_LOCK:
+                items = prompt_templates.add(str(TEMPLATES_FILE), clean, text)
+            return {"ok": True, "name": clean, "list": items}
+        except ValueError:
+            return {"ok": False, "status": "The text must not be empty, at most 4000 characters, and you can keep up to 50 templates."}
+        except Exception as exc:
+            _log("template_add failed: " + repr(exc))
+            return {"ok": False, "status": "Could not save the template."}
+
+    def template_remove(self, name) -> dict:
+        try:
+            with _TPL_LOCK:
+                ok = prompt_templates.remove(str(TEMPLATES_FILE), name)
+            return {"ok": ok, "list": prompt_templates.load(str(TEMPLATES_FILE))}
+        except Exception as exc:
+            _log("template_remove failed: " + repr(exc))
+            return {"ok": False, "list": []}
+
+    def search_chats(self, query) -> dict:
+        """{chat id: snippet} for chats whose messages contain every word of the query."""
+        try:
+            with _STORE:
+                return chat_search.search(CHATS_DIR, str(query or "")[:200], limit=200)
+        except Exception as exc:
+            _log("search_chats failed: " + repr(exc))
+            return {}
 
     def _purge_empty(self, keep="") -> None:
         """Chats with no messages are never kept: delete them (except `keep` and anything still working)."""
@@ -941,6 +1640,34 @@ class Api:
             return out
         except Exception:
             return []
+
+    def busy_info(self) -> dict:
+        """What every working chat is doing right now, for the chat list: {sid: {phase, step, secs, bg}}."""
+        out = {}
+        try:
+            now = time.time()
+            for lock, table in ((self._chats_lock, self._chats), (self._jobs_lock, self._jobs)):
+                with lock:
+                    items = list(table.items())
+                for sid, state in items:
+                    if not state.get("busy") or sid in out:
+                        continue
+                    step = ""
+                    try:
+                        with state["lock"]:
+                            for it in reversed(live_state.snapshot(state["live"])):
+                                if it.get("k") != "text" and it.get("text"):
+                                    step = str(it["text"])[:80]
+                                    break
+                            bg = len(state.get("bg") or {})
+                            phase = state.get("phase") or "think"
+                            started = state.get("started", now)
+                    except Exception:
+                        phase, started, bg = "think", now, 0
+                    out[sid] = {"phase": phase, "step": step, "secs": int(max(0.0, now - started)), "bg": bg}
+        except Exception as exc:
+            _log("busy_info failed: " + repr(exc))
+        return out
 
     def delete_session(self, sid) -> bool:
         try:
@@ -1060,6 +1787,29 @@ class Api:
             _log("copy_media failed: " + repr(exc))
             return {"ok": False}
 
+    def list_pictures(self, limit=300) -> list:
+        """Pictures Atlas made (~/Atlas/images), newest first, with an address the page can show."""
+        try:
+            folder = Path.home() / "Atlas" / "images"
+            if not folder.is_dir():
+                return []
+            files = [p for p in folder.iterdir() if p.is_file() and p.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp", ".gif")]
+            files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+            return [{"path": str(p), "url": _media_url(p), "name": p.name, "t": p.stat().st_mtime} for p in files[:int(limit)]]
+        except Exception as exc:
+            _log("list_pictures failed: " + repr(exc))
+            return []
+
+    def open_pictures_folder(self) -> dict:
+        try:
+            folder = Path.home() / "Atlas" / "images"
+            folder.mkdir(parents=True, exist_ok=True)
+            os.startfile(str(folder))   # noqa: S606
+            return {"ok": True}
+        except Exception as exc:
+            _log("open_pictures_folder failed: " + repr(exc))
+            return {"ok": False}
+
     def open_media(self, path) -> dict:
         """Open the picture/video in the normal Windows app."""
         try:
@@ -1096,29 +1846,75 @@ class Api:
             _log("open_chats_folder failed: " + repr(exc))
             return {"status": "Could not open the folder."}
 
-    def export_chat(self, sid) -> dict:
-        """Save one chat as a text file (the user picks where)."""
+    def export_chat(self, sid, fmt="") -> dict:
+        """Save one chat as PDF, Word (.docx) or text; the user picks where. fmt "" = the dialog offers all three
+        (PDF first) and the kind follows the file ending the user ends up with."""
         try:
             import webview
             data = _store_load(sid)
-            msgs = data.get("messages") or []
-            if not msgs:
+            if not (data.get("messages") or []):
                 return {"status": "This chat is empty."}
-            lines = []
-            for m in msgs:
-                who = "You" if m.get("role") == "user" else "Atlas"
-                lines.append(who + ":\n" + mask_names(str(m.get("text", ""))) + "\n")
-            title = re.sub(r'[\\/:*?"<>|]+', "", data.get("title") or "chat").strip()[:40] or "chat"
+            title, parts = _export_parts(data)
+            kinds = {"pdf": "PDF document (*.pdf)", "docx": "Word document (*.docx)", "txt": "Text file (*.txt)"}
+            fmt = {"word": "docx", "doc": "docx", "text": "txt"}.get(str(fmt or "").lower(), str(fmt or "").lower())
+            order = [fmt] + [k for k in kinds if k != fmt] if fmt in kinds else list(kinds)
+            safe = re.sub(r'[\\/:*?"<>|]+', "", title).strip()[:40] or "chat"
             dialog_type = getattr(getattr(webview, "FileDialog", None), "SAVE", None) or webview.SAVE_DIALOG
-            res = webview.windows[0].create_file_dialog(dialog_type, save_filename="Atlas - " + title + ".txt")
+            res = webview.windows[0].create_file_dialog(dialog_type, save_filename="Atlas - " + safe + "." + order[0],
+                                                        file_types=tuple(kinds[k] for k in order))
             if not res:
                 return {"status": "Cancelled."}
-            path = res if isinstance(res, str) else res[0]
-            Path(path).write_text("\n".join(lines), encoding="utf-8")
-            return {"status": "Chat saved."}
+            path = Path(res if isinstance(res, str) else res[0])
+            kind = path.suffix.lower().lstrip(".")
+            if kind not in kinds:
+                kind = order[0]
+                path = path.with_name(path.name + "." + kind)
+            if kind == "pdf":
+                if not _html_to_pdf(_export_html(title, parts), str(path)):
+                    return {"status": "Could not make the PDF (Microsoft Edge is needed). Try Word instead."}
+            elif kind == "docx":
+                path.write_bytes(_export_docx(title, parts))
+            else:
+                path.write_text("\n".join(who + ":\n" + text + "\n" for who, text in parts), encoding="utf-8")
+            return {"status": "Chat saved as " + path.name + ".", "ok": True}
+        except PermissionError:
+            return {"status": "Could not save there. Is the file open in another program?"}
         except Exception as exc:
             _log("export_chat failed: " + repr(exc))
             return {"status": "Could not save the chat."}
+
+    def add_to_site(self, path, name, data) -> dict:
+        """A file dropped on the preview: copy it into the shown website's folder (pictures -> images/, other -> files/)."""
+        try:
+            site = Path(str(path))
+            if not site.is_file():
+                return {"ok": False, "status": "Open one of your websites in the preview first."}
+            safe = re.sub(r"[^\w.\-]", "_", Path(str(name)).name.replace(" ", "-"))[:80].strip("._") or "file"
+            raw = base64.b64decode(data)
+            if len(raw) > 25 * 1024 * 1024:
+                return {"ok": False, "status": "That file is too big (max 25 MB)."}
+            stem, ext = os.path.splitext(safe)
+            sub = "images" if ext.lower() in SITE_IMG_EXT else "files"
+            folder = site.parent / sub
+            folder.mkdir(exist_ok=True)
+            out, n = folder / safe, 2
+            while out.exists():
+                out = folder / ("%s-%d%s" % (stem, n, ext))
+                n += 1
+            out.write_bytes(raw)
+            return {"ok": True, "rel": sub + "/" + out.name, "folder": str(site.parent), "image": sub == "images"}
+        except Exception as exc:
+            _log("add_to_site failed: " + repr(exc))
+            return {"ok": False, "status": "Could not add that file to the website."}
+
+    def site_pages(self, path) -> list:
+        """The pages of the website shown in the preview (for the page tabs), relative to its folder."""
+        try:
+            p = Path(str(path))
+            return _site_pages(p.parent) if p.is_file() else []
+        except Exception as exc:
+            _log("site_pages failed: " + repr(exc))
+            return []
 
     def _main_hwnd(self):
         u = _user32()
@@ -1277,6 +2073,27 @@ class Api:
         except Exception as exc:
             _log("win_drag failed: " + repr(exc))
 
+    def hotkey_name(self) -> str:
+        return _HOTKEY["name"]
+
+    def _hotkey_pressed(self) -> None:
+        h = self._main_hwnd()
+        if not h:
+            return
+        u = ctypes.windll.user32
+        u.GetForegroundWindow.restype = ctypes.c_void_p
+        front = u.GetForegroundWindow()
+        if front and int(front) == int(h) and not u.IsIconic(h):
+            u.ShowWindow(h, SW_MINIMIZE)
+            return
+        if u.IsIconic(h):
+            u.ShowWindow(h, SW_RESTORE)
+        u.ShowWindow(h, SW_SHOW)
+        u.SetForegroundWindow(h)
+        win = getattr(self, "_main_win", None)
+        if win:
+            win.evaluate_js("(function(){var i=document.getElementById('input');if(i){i.focus();}})()")
+
     def win_min(self) -> None:
         try:
             h = self._main_hwnd()
@@ -1330,6 +2147,7 @@ class Api:
         _log("closing: window did not close by itself, ending Atlas")
         try:
             self._shutdown()
+            self._install_staged()
         finally:
             os._exit(0)
 
@@ -1382,7 +2200,22 @@ class Api:
                 threading.Thread(target=srv.serve_forever, daemon=True).start()
                 self._servers[folder] = srv
         url = "http://127.0.0.1:%d/%s" % (srv.server_address[1], urllib.parse.quote(p.name))
-        return {"url": url, "name": p.name, "path": str(p), "mtime": p.stat().st_mtime}
+        stamp = _site_stamp(folder)
+        return {"url": url, "name": p.name, "path": str(p), "mtime": p.stat().st_mtime,
+                "stamp": stamp, "settled": time.time() - stamp > 1.2}
+
+    def cloud_only(self) -> bool:
+        """True on a PC without the local helper: the page then shows only the Atlas mode."""
+        return CLOUD_ONLY
+
+    def site_stamp(self, path) -> dict:
+        """Newest change time of ANY file of this site (html, css, js, pictures), and whether writing has stopped."""
+        try:
+            stamp = _site_stamp(str(Path(path).parent))
+            return {"stamp": stamp, "settled": time.time() - stamp > 1.2}
+        except Exception as exc:
+            _log("site_stamp failed: " + repr(exc))
+            return {"stamp": 0, "settled": True}
 
     def open_external(self, path) -> dict:
         """Open the website file in the normal browser."""
@@ -1611,7 +2444,7 @@ class Api:
         _store_add(sid, "user", _user_line(text, images))
         if context and text.strip() and not images:  # with a picture, earlier answers must not get in the way
             text = context + "New request from the user: " + text
-        return text, images, (mode if mode in MODES else "claude")
+        return text, images, ("claude" if CLOUD_ONLY or mode not in MODES else mode)
 
     def _answer(self, sid, text, mode, images, job):
         """Do the work for one message. Returns (reply, who); who == "App" means a failure message."""
@@ -1665,13 +2498,35 @@ class Api:
             job = self._jobs.get(sid)
         return bool((st and st.get("busy")) or (job and job.get("busy")))
 
-    def job_start(self, sid, text, mode="auto", images=None) -> dict:
+    def _make_room(self, sid) -> None:
+        """'Send now' on a queued message: end the answer in progress RIGHT AWAY without killing the chat's
+        process (an interrupt, so its background jobs keep running), or stop a Quick/Local/Polish job.
+        Waits up to 8 s until the chat is free."""
+        with self._chats_lock:
+            st = self._chats.get(sid)
+        if st and st.get("busy") and st["proc"].poll() is None:
+            try:
+                with st["lock"]:
+                    st["interrupting"] = True
+                st["proc"].stdin.write(json.dumps({"type": "control_request", "request_id": "int-" + uuid.uuid4().hex[:8],
+                                                   "request": {"subtype": "interrupt"}}) + "\n")
+                st["proc"].stdin.flush()
+            except (OSError, ValueError) as exc:
+                _log("interrupt failed: " + repr(exc))
+        self._stop_job(sid, quiet=True)
+        end = time.time() + 8
+        while time.time() < end and self._chat_working(sid):
+            time.sleep(0.1)
+
+    def job_start(self, sid, text, mode="auto", images=None, now=False) -> dict:
         """Start Quick / Local / Big project / Polish for this chat in the background. Returns {"ok": True}
         at once; the answer arrives through job_poll (and is saved into this chat, whichever chat is open)."""
         try:
             sid = str(sid)
             if not sid.isalnum():
                 return {"ok": False, "error": INTERNAL_ERROR}
+            if now:
+                self._make_room(sid)
             with self._chats_lock:
                 st = self._chats.get(sid)
                 aura_busy = bool(st and st.get("busy"))
@@ -1690,7 +2545,8 @@ class Api:
                     if self._jobs.get(sid) is job:
                         del self._jobs[sid]
                 return {"ok": False, "error": "This chat could not be saved. Please start a new chat."}
-            job["mode"] = mode
+            job["mode"], job["sid"] = mode, sid
+            _undo_begin(sid)
             job["phase"] = {"big": "big", "polish": "polish"}.get(mode, "look" if images else "think")
             threading.Thread(target=self._run_job, args=(sid, job, text, mode, images), daemon=True).start()
             return {"ok": True}
@@ -1711,8 +2567,13 @@ class Api:
             self._save_answer(sid, reply, who)
             job["busy"] = False
             ev = {"t": "done", "text": reply, "error": who == "App", "note": who == "Note"}
+            info = _undo_info(sid)
+            if info:
+                ev["undo"] = info
             live_state.apply(job["live"], ev)
             live_state.push(job["events"], ev)
+        if who != "Note":   # not after Stop
+            threading.Thread(target=self._work_done, args=(sid, reply, who == "App"), daemon=True).start()
 
     def _job_event(self, job, ev) -> None:
         if not job:
@@ -1798,6 +2659,8 @@ class Api:
                 return "Stopped."
             env = _clean_env("off" if force_no_think else None)
             env.update(AURA_PROGRESS="1", AGENT_DEADLINE=str(LOCAL_DEADLINE), PYTHONUNBUFFERED="1")
+            if job and job.get("sid"):
+                env["AURA_UNDO_PTR"] = str(_undo_ptr(job["sid"]))
 
             def on_line(line):
                 if line.startswith(PROGRESS_PREFIX):
@@ -2000,6 +2863,34 @@ class Api:
         finally:
             self._upd_lock.release()
 
+    def update_stage(self) -> dict:
+        """Quiet download of a new version; it is installed when Atlas closes. Never on the PC that publishes
+        (it would overwrite work in progress)."""
+        if getattr(sys, "frozen", False) or (ROOT / "release" / "publish.json").exists():
+            return {"ok": False}
+        info = self.check_update()
+        if not info.get("newer"):
+            return {"ok": False}
+        v = info.get("version", "")
+        if self._staged != v or not self._upd_files:
+            if not self.update_download().get("ok"):
+                return {"ok": False}
+            self._staged = v
+        return {"ok": True, "version": v}
+
+    def _install_staged(self) -> None:
+        """On closing: put the quietly downloaded version in place and remember to say so next time."""
+        with self._close_lock:
+            if not self._staged or self._restarting or not self._upd_files:
+                return
+            self._staged = ""
+            r = self.update_install()
+            if r.get("ok"):
+                try:
+                    (ROOT / "logs" / "updated_to.txt").write_text(r.get("version", ""), encoding="utf-8")
+                except OSError as exc:
+                    _log("could not note the update: " + repr(exc))
+
     def update_install(self) -> dict:
         """Step 2: write the downloaded files (chats, logs and this PC's settings are never touched)."""
         if not self._upd_lock.acquire(blocking=False):
@@ -2008,6 +2899,8 @@ class Api:
             files, self._upd_files = self._upd_files, None
             if not files:
                 return {"ok": False, "status": "Nothing was downloaded yet. Please press Retry."}
+            if CLOUD_ONLY:   # this copy keeps its own instructions (no local helper) and never gets the Qwen tools
+                files = {k: v for k, v in files.items() if k not in ("CLAUDE.md", "do.bat", "polish.bat")}
             written = updater.apply_update(files, ROOT)
             if "requirements.txt" in written:
                 try:
@@ -2094,6 +2987,37 @@ class Api:
         except Exception as exc:
             _log("closing windows before restart: " + repr(exc))
 
+    def undo_turn(self, sid, turn="") -> dict:
+        """Put back the files one turn changed (turn "" = the newest turn that changed files)."""
+        try:
+            sid, turn = str(sid), str(turn or "")
+            base = UNDO_DIR / sid
+            if not sid.isalnum() or not base.is_dir():
+                return {"ok": False, "status": "Nothing to undo."}
+            if turn:
+                if not all(c.isalnum() or c == "_" for c in turn):
+                    return {"ok": False, "status": "Nothing to undo."}
+                jdir = base / turn
+            else:
+                cands = [d for d in sorted(base.iterdir(), reverse=True)
+                         if d.is_dir() and undo_journal.entries(d) and not undo_journal.is_undone(d)]
+                if not cands:
+                    return {"ok": False, "status": "Nothing to undo."}
+                jdir = cands[0]
+            r = undo_journal.undo(jdir)
+            if r["already"]:
+                return {"ok": False, "status": "Already undone."}
+            n = len(r["restored"]) + len(r["removed"])
+            if r["errors"]:
+                _log("undo errors: " + "; ".join(r["errors"])[:1000])
+                return {"ok": n > 0, "status": "Undid {} file(s); {} could not be put back.".format(n, len(r["errors"]))}
+            if not n:
+                return {"ok": False, "status": "Nothing to undo."}
+            return {"ok": True, "status": "Undone: {} file(s) put back.".format(n)}
+        except Exception as exc:
+            _log("undo failed: " + repr(exc))
+            return {"ok": False, "status": "Could not undo."}
+
     def btw(self, sid, question) -> dict:
         """/btw: a quick side question. The fast model answers it with the chat as background; nothing is saved
         into the chat, no tools that change things are allowed, and work in progress is not disturbed."""
@@ -2114,6 +3038,40 @@ class Api:
             return {"ok": True, "text": reply}
         except Exception as exc:
             _log("btw failed: " + repr(exc))
+            return {"ok": False, "error": TRY_AGAIN}
+
+    def side_ask(self, sid, question, quote="", history=None) -> dict:
+        """The side chat (like Claude's): a question about the chat (or a quoted part of it), answered by the fast
+        model WITHOUT touching the chat: nothing is saved, nothing is changed, work in progress keeps running.
+        history = earlier side turns [{"q": .., "a": ..}] so follow-up questions make sense."""
+        q = str(question or "").strip()[:4000]
+        if not q:
+            return {"ok": False, "error": "Type a question first."}
+        try:
+            quote = str(quote or "").strip()[:4000]
+            turns = []
+            for t in (history if isinstance(history, list) else [])[-8:]:
+                if isinstance(t, dict) and t.get("q") and t.get("a"):
+                    turns.append("User: " + str(t["q"])[:2000] + "\nYou: " + str(t["a"])[:3000])
+            context = _history(str(sid)) if str(sid).isalnum() else ""
+            prompt = ("SIDE CHAT. You are Atlas answering a side question in a small panel next to the main chat. "
+                      "Answer clearly and briefly (short paragraphs or a short list), in the language of the question. "
+                      "Do not run any command, do not change any file and do not start any work; if the question "
+                      "needs real work, say in one line that it can be sent to the main chat. "
+                      "Never mention this panel, tools or how you work.\n\n"
+                      + (("The main chat so far (background only):\n" + context + "\n\n") if context else "")
+                      + (("The user highlighted this part and is asking about it:\n\"\"\"\n" + quote + "\n\"\"\"\n\n") if quote else "")
+                      + (("Earlier in this side chat:\n" + "\n\n".join(turns) + "\n\n") if turns else "")
+                      + "Side question: " + q)
+            reply = run_claude(prompt, QUICK_MODEL, ["--disallowedTools", "Bash", "PowerShell", "Write", "Edit",
+                                                    "MultiEdit", "NotebookEdit"], 180, None, "off")
+            if reply is None:
+                return {"ok": False, "error": NOT_SET_UP}
+            if reply in (TRY_AGAIN, NOT_SIGNED_IN) or reply.startswith("Atlas took too long"):
+                return {"ok": False, "error": reply}
+            return {"ok": True, "text": reply.strip() or "No answer."}
+        except Exception as exc:
+            _log("side_ask failed: " + repr(exc))
             return {"ok": False, "error": TRY_AGAIN}
 
     def set_think(self, level) -> dict:
@@ -2138,7 +3096,8 @@ class Api:
         with self._chats_lock:
             st = self._chats.get(sid)
             if st and st["proc"].poll() is None:
-                if (st.get("model") == model and st.get("think") == level) or st.get("busy"):
+                if (st.get("model") == model and st.get("think") == level) or st.get("busy") or st.get("bg"):
+                    # (a background job still runs in it: never restart, that would kill the job)
                     return st
                 _kill_tree(st["proc"])  # the mode or Thinking level changed: restart it (the same conversation is resumed)
                 self._chats.pop(sid, None)
@@ -2148,12 +3107,15 @@ class Api:
                 return None
             cmd = ([exe, "-p", "--input-format", "stream-json", "--output-format", "stream-json",
                     "--verbose", "--include-partial-messages", "--permission-mode", "bypassPermissions",
-                    "--model", model, "--append-system-prompt", AURA_PERSONA,
-                    "--disallowedTools", "AskUserQuestion", "EnterPlanMode", "ExitPlanMode"]
+                    "--model", model, "--append-system-prompt", _persona(),
+                    "--disallowedTools", "AskUserQuestion", "EnterPlanMode", "ExitPlanMode",
+                    "--settings", UNDO_SETTINGS]
                    + _effort_args(level) + _claude_session(sid))
+            penv = _clean_env(level)
+            penv["AURA_UNDO_PTR"] = str(_undo_ptr(sid))
             try:
                 proc = subprocess.Popen(
-                    cmd, cwd=str(ROOT), env=_clean_env(level), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                    cmd, cwd=str(ROOT), env=penv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace", **_hidden())
             except OSError as exc:
                 _log("could not start chat process: " + repr(exc))
@@ -2181,6 +3143,56 @@ class Api:
             live_state.push(st["events"], ev)
         st["last"] = time.time()
 
+    @staticmethod
+    def _bg_track(st, obj, line) -> None:
+        """Remember the background commands/helpers Atlas started in this chat until their end notice arrives,
+        so queued messages wait for them (caller holds st["lock"]). A turn nobody asked for = Atlas reacting
+        to a finished background job; its end also counts as that job's end if no clearer notice came."""
+        bg = st.setdefault("bg", {})
+        done = st.setdefault("bg_done", set())
+        if not isinstance(obj, dict):
+            return
+        typ, sub = obj.get("type"), str(obj.get("subtype") or "")
+        if typ == "assistant":
+            for b in (obj.get("message") or {}).get("content") or []:
+                if isinstance(b, dict) and b.get("type") == "tool_use" and b.get("id"):
+                    inp = b.get("input")
+                    if isinstance(inp, dict) and inp.get("run_in_background") is True:
+                        bg[b["id"]] = time.time()
+        ended = []
+        if sub == "background_tasks_changed":          # the full list of running jobs (also sent when one STARTS)
+            if obj.get("tasks") == [] and bg:
+                bg.clear()
+                st["bg_seen"] = st["bg_noticed"] = True
+        elif typ == "system" and "task" in sub and sub not in ("task_started", "task_progress", "task_updated"):
+            if str(obj.get("status") or "") not in ("running", "started", "pending"):
+                ended.append(str(obj.get("tool_use_id") or ""))
+        elif typ == "user" and "<task-notification>" in line:
+            ids = TASK_ID_RE.findall(line)
+            ended.extend(ids or [""] * line.count("<task-notification>"))
+        for tid in ended:
+            if tid and tid in done:
+                continue
+            if tid:
+                done.add(tid)
+            if tid in bg:
+                bg.pop(tid)
+            elif bg and not tid:
+                bg.pop(min(bg, key=bg.get))
+            st["bg_seen"] = st["bg_noticed"] = True
+        if not st.get("busy"):
+            if typ in ("assistant", "stream_event") or (typ == "system" and sub == "init"):
+                if not st.get("auto"):
+                    st["auto"], st["bg_seen"] = True, st.pop("bg_noticed", False) or bool(ended)
+            elif typ == "result" and st.get("auto"):
+                if not st.get("bg_seen") and bg:
+                    bg.pop(min(bg, key=bg.get))
+                st["auto"] = False
+                st["auto_n"] = st.get("auto_n", 0) + 1
+        now = time.time()
+        for k in [k for k, t0 in bg.items() if now - t0 > BG_MAX_SECONDS]:
+            bg.pop(k)
+
     def _read_chat(self, sid, st):
         """Turn the process output into small events for the page (picked up by chat_poll). The reply is saved
         into THIS chat when the turn ends, whichever chat the page shows."""
@@ -2195,7 +3207,7 @@ class Api:
             for ev in events:
                 if ev.get("t") == "done" and ev.get("error"):
                     raw_text = ev.get("text", "")
-                    ev["text"] = NOT_SIGNED_IN if _needs_login(raw_text) else (_friendly(raw_text) or TRY_AGAIN)
+                    ev["text"] = _friendly(raw_text) or TRY_AGAIN
                 elif ev.get("t") == "tool":
                     try:
                         kind = tool_kind_from_line(line)
@@ -2233,14 +3245,42 @@ class Api:
                 is_result = isinstance(obj, dict) and obj.get("type") == "result"
                 reply = tr.saved_text() if is_result else ""   # read before the result line resets it
                 events = translate(line)
+                if is_result:
+                    try:
+                        use = obj.get("usage") or {}
+                        tok = sum(int(use.get(k) or 0) for k in ("input_tokens", "output_tokens",
+                                  "cache_read_input_tokens", "cache_creation_input_tokens"))
+                        usage_meter.add(USAGE_FILE, "claude", cost=float(obj.get("total_cost_usd") or 0), tokens=tok)
+                    except Exception as exc:
+                        _log("usage count failed: " + repr(exc))
+                    info = _undo_info(sid)
+                    if info:
+                        for ev in events:
+                            if ev.get("t") == "done":
+                                ev["undo"] = info
                 with st["lock"]:
-                    if is_result and not st["stopped"]:
+                    try:
+                        self._bg_track(st, obj, line)
+                    except Exception as exc:
+                        _log("background job tracking: " + repr(exc))
+                    if is_result and st.get("interrupting"):  # ended by 'Send now': keep what was written
+                        st["interrupting"] = False
+                        if st.get("busy") and not st["stopped"]:
+                            if reply:
+                                self._save_reply(sid, reply)
+                            self._save_answer(sid, "Interrupted to send your next message.", "Note")
+                            st["busy"] = False
+                            self._publish(st, [{"t": "done", "note": True, "text": "Interrupted to send your next message."}])
+                        events = []
+                    elif is_result and not st["stopped"]:
                         if reply:
                             self._save_reply(sid, reply)
                         for ev in events:
                             if ev.get("t") == "done" and ev.get("error"):
                                 self._save_answer(sid, ev.get("text") or TRY_AGAIN, "App")
                         st["busy"] = False
+                        failed = any(ev.get("t") == "done" and ev.get("error") for ev in events)
+                        threading.Thread(target=self._work_done, args=(sid, reply, failed), daemon=True).start()
                     if events and not st["stopped"]:
                         self._publish(st, events)
                 if is_result:
@@ -2268,6 +3308,8 @@ class Api:
                 if partial:
                     self._save_reply(sid, partial)
                 login = any(_needs_login(n) for n in noise)
+                if login:
+                    _start_sign_in()
                 msg = NOT_SIGNED_IN if login else "Atlas stopped unexpectedly. Please send your message again."
                 self._save_answer(sid, msg, "App")
                 st["busy"] = False
@@ -2339,7 +3381,7 @@ class Api:
                                 self._publish(st, [{"t": "done", "error": True, "text": msg}])
                             st["stopped"] = True
                         self._stop_chat(sid)
-                    elif idle > IDLE_STOP_SECONDS and not st.get("busy") and alive:
+                    elif idle > IDLE_STOP_SECONDS and not st.get("busy") and not st.get("bg") and alive:
                         _log("chat {} idle for 20 minutes: stopping its background process".format(sid))
                         self._stop_chat(sid)
             except Exception as exc:
@@ -2402,10 +3444,14 @@ class Api:
             # Pictures cost many tokens, so the free local assistant can read them too (do.bat --image).
             _prune_old_pictures()
             paths = _save_pictures(images, PICS_DIR)
-            text = ("The user attached " + str(len(paths)) + " picture(s); you can see them directly. Qwen can also read"
-                    " them for free if you want a second look or a detailed description: run do.bat"
-                    " \"<your question about it>\" --image <path> (saved at: " + "; ".join(paths) + ").\n\n"
-                    + (text or "What is in the picture?"))
+            if CLOUD_ONLY:
+                text = ("The user attached " + str(len(paths)) + " picture(s); you can see them directly (saved at: "
+                        + "; ".join(paths) + ").\n\n" + (text or "What is in the picture?"))
+            else:
+                text = ("The user attached " + str(len(paths)) + " picture(s); you can see them directly. Qwen can also read"
+                        " them for free if you want a second look or a detailed description: run do.bat"
+                        " \"<your question about it>\" --image <path> (saved at: " + "; ".join(paths) + ").\n\n"
+                        + (text or "What is in the picture?"))
         if carried:
             text = ("Summary of this chat so far (Qwen wrote it to save tokens; treat it as your memory):\n" + carried
                     + "\n\nNow the user says:\n" + text)
@@ -2415,14 +3461,17 @@ class Api:
                                                "data": im["data"]}} for im in images]
         return blocks + [{"type": "text", "text": text or "What is in this picture?"}], bool(carried)
 
-    def chat_send(self, sid, text, images=None, mode="claude") -> dict:
+    def chat_send(self, sid, text, images=None, mode="claude", now=False) -> dict:
         try:
             sid = str(sid)
+            if now:
+                self._make_room(sid)
             if self._chat_working(sid):
                 return {"ok": False, "error": WORKING_ELSEWHERE}
             text = text or ""
             images = _valid_pictures(images)
             content, used_summary = self._compose_chat_message(sid, text, images)
+            _undo_begin(sid)
             line = json.dumps({"type": "user", "message": {"role": "user", "content": content}}) + "\n"
             try:
                 _store_add(sid, "user", _user_line(text, images))   # first, so the reply always comes after it
@@ -2430,7 +3479,7 @@ class Api:
                 _log("could not save user message: " + repr(exc))
             st = None
             for attempt in (1, 2):  # one automatic retry: if the process died, start a fresh one
-                st = self._claude_proc(sid, "auto" if mode == "auto" else "claude")
+                st = self._claude_proc(sid, "auto" if mode == "auto" and not CLOUD_ONLY else "claude")
                 if st is None:
                     self._save_answer(sid, NOT_SET_UP, "App")
                     return {"ok": False, "error": NOT_SET_UP}
@@ -2438,7 +3487,7 @@ class Api:
                     with st["lock"]:  # a new turn: nothing left over from the previous one
                         del st["events"][:]
                         del st["live"][:]
-                        st["busy"], st["stopped"] = True, False
+                        st["busy"], st["stopped"], st["interrupting"] = True, False, False
                         st["last"] = st["started"] = time.time()
                         st["phase"] = "look" if images else "think"
                         st["line"], st["retried"] = line, False
@@ -2452,6 +3501,8 @@ class Api:
                     self._stop_chat(sid)
             else:
                 err = NOT_SIGNED_IN if st and any(_needs_login(n) for n in st.get("noise", [])) else CANT_START
+                if err == NOT_SIGNED_IN:
+                    _start_sign_in()
                 self._save_answer(sid, err, "App")
                 return {"ok": False, "error": err}
             if used_summary:
@@ -2472,6 +3523,26 @@ class Api:
             return [json.dumps(e) for e in out]
         except Exception:
             return []
+
+    def chat_state(self, sid) -> dict:
+        """For queued messages: is this chat answering (busy), how many background jobs still run (bg),
+        is Atlas reacting to a finished job right now (auto), and how many such reactions happened (turns)."""
+        try:
+            sid = str(sid)
+            with self._chats_lock:
+                st = self._chats.get(sid)
+            alive = bool(st and st["proc"].poll() is None)
+            out = {"busy": self._chat_working(sid), "bg": 0, "auto": False, "turns": 0}
+            if st:
+                with st["lock"]:
+                    now = time.time()
+                    out["bg"] = sum(1 for t0 in (st.get("bg") or {}).values() if now - t0 <= BG_MAX_SECONDS) if alive else 0
+                    out["auto"] = bool(alive and st.get("auto"))
+                    out["turns"] = st.get("auto_n", 0)
+            return out
+        except Exception as exc:
+            _log("chat_state failed: " + repr(exc))
+            return {"busy": False, "bg": 0, "auto": False, "turns": 0}
 
     def chat_stop(self, sid) -> bool:
         """The Stop button: keep what was already written, note that it was stopped, end the process.
@@ -3111,11 +4182,75 @@ def _anim_thread(hwnd) -> None:
                 _ANIM["job"] = ("res", full)
                 u.PostThreadMessageW(_ANIM["tid"], WM_ANIM, 0, 0)
 
+        class MINMAX(ctypes.Structure):  # MINMAXINFO
+            _fields_ = [("res", w.POINT), ("maxSize", w.POINT), ("maxPos", w.POINT), ("minTrack", w.POINT),
+                        ("maxTrack", w.POINT)]
+
+        u.MonitorFromWindow.restype, u.MonitorFromWindow.argtypes = w.HANDLE, [w.HWND, w.DWORD]
+
+        def fit_maximized(lp):
+            """A frameless window maximizes over the whole monitor, taskbar included. Tell Windows to use the
+            monitor's work area instead (the screen minus the taskbar), on whichever monitor Atlas is on."""
+            mi = MONITORINFO()
+            mi.cbSize = ctypes.sizeof(MONITORINFO)
+            if not u.GetMonitorInfoW(u.MonitorFromWindow(hwnd, 2), ctypes.byref(mi)):   # 2 = nearest monitor
+                return
+            mm = MINMAX.from_address(lp)
+            mm.maxPos.x, mm.maxPos.y = mi.rcWork.left - mi.rcMonitor.left, mi.rcWork.top - mi.rcMonitor.top
+            mm.maxSize.x, mm.maxSize.y = mi.rcWork.right - mi.rcWork.left, mi.rcWork.bottom - mi.rcWork.top
+
+        u.IsZoomed.argtypes = [w.HWND]
+
+        def clamp_maximized(lp):
+            """Second guard: a maximized move that would cover the whole monitor is cut to the work area."""
+            p = WPOS.from_address(lp)
+            if p.flags & 0x1:   # SWP_NOSIZE
+                return
+            mi = MONITORINFO()
+            mi.cbSize = ctypes.sizeof(MONITORINFO)
+            if not u.GetMonitorInfoW(u.MonitorFromWindow(hwnd, 2), ctypes.byref(mi)):
+                return
+            m, wk = mi.rcMonitor, mi.rcWork
+            _ANIM["work_h"] = wk.bottom - wk.top
+            if (wk.right - wk.left, wk.bottom - wk.top) == (m.right - m.left, m.bottom - m.top):
+                return   # no taskbar on this monitor (auto-hide): nothing to do
+            if p.cx >= m.right - m.left and p.cy >= m.bottom - m.top:
+                p.x, p.y, p.cx, p.cy = wk.left, wk.top, wk.right - wk.left, wk.bottom - wk.top
+                if not _ANIM.get("maxfit_logged"):
+                    _ANIM["maxfit_logged"] = True
+                    _log("maximize: kept the taskbar visible")
+
+        def refit_maximized():
+            """Last guard: if something stretched the maximized window over the taskbar, put it back above it."""
+            time.sleep(0.05)
+            try:
+                if not u.IsZoomed(hwnd):
+                    return
+                mi = MONITORINFO()
+                mi.cbSize = ctypes.sizeof(MONITORINFO)
+                if not u.GetMonitorInfoW(u.MonitorFromWindow(hwnd, 2), ctypes.byref(mi)):
+                    return
+                r = w.RECT()
+                u.GetWindowRect(hwnd, ctypes.byref(r))
+                wk = mi.rcWork
+                if (r.left, r.top, r.right, r.bottom) != (wk.left, wk.top, wk.right, wk.bottom) and                         r.bottom - r.top > wk.bottom - wk.top:
+                    u.SetWindowPos(hwnd, None, wk.left, wk.top, wk.right - wk.left, wk.bottom - wk.top, 0x0014)
+            except Exception as exc:
+                _log("maximize refit: " + repr(exc))
+
         def hook(code, wparam, lparam):
             try:
                 if code >= 0:
                     c = CWP.from_address(lparam)
+                    if c.message == 0x24 and c.hwnd == hwnd:   # WM_GETMINMAXINFO
+                        fit_maximized(c.lParam)
+                    if c.message == 0x47 and c.hwnd == hwnd and u.IsZoomed(hwnd):   # WM_WINDOWPOSCHANGED
+                        wp = WPOS.from_address(c.lParam)   # only a real resize to (almost) full monitor height
+                        if not wp.flags & 0x1 and wp.cy > _ANIM.get("work_h", 1 << 30):
+                            threading.Thread(target=refit_maximized, daemon=True).start()
                     if c.message == 0x46 and c.hwnd == hwnd:   # WM_WINDOWPOSCHANGING
+                        if u.IsZoomed(hwnd):
+                            clamp_maximized(c.lParam)
                         on_pos_changing(c.lParam)
             except Exception as exc:
                 _log("anim hook: " + repr(exc))
@@ -3349,7 +4484,7 @@ def _install_extras() -> None:
     """Quietly install the packages newer features need (once a day at most, only into this app's own .venv): the video
     packages, the graphics-card speech libraries on PCs with an NVIDIA card, and a weekly yt-dlp refresh (sites change)."""
     try:
-        if Path(CHILD_PY).parent.parent.name != ".venv":
+        if Path(CHILD_PY).parent.parent.name != ".venv" or CLOUD_ONLY:   # cloud copy: no video/voice parts (GBs)
             return
         time.sleep(EXTRAS_DELAY)   # let the window open first: this check is heavy and nothing waits for it
         wanted = list(EXTRA_PACKAGES) + (list(GPU_PACKAGES) if shutil.which("nvidia-smi") else [])
@@ -3373,6 +4508,21 @@ def _install_extras() -> None:
             _log("yt-dlp refresh " + ("ok" if code == 0 else "failed: " + (err.strip().splitlines() or ["?"])[-1][:200]))
     except Exception as exc:
         _log("extras failed: " + repr(exc))
+
+
+def _use_bundled_claude() -> None:
+    """A ready-made copy (test PC) can carry Claude itself in bin/claude.exe and a login key in claude_token.txt
+    (made with `claude setup-token`), so nothing has to be installed or signed in there."""
+    try:
+        if (ROOT / "bin" / "claude.exe").exists():
+            os.environ["PATH"] = str(ROOT / "bin") + os.pathsep + os.environ.get("PATH", "")
+        tok = ROOT / "claude_token.txt"
+        if tok.exists() and not os.environ.get("CLAUDE_CODE_OAUTH_TOKEN"):
+            key = tok.read_text(encoding="utf-8-sig").strip()
+            if key:
+                os.environ["CLAUDE_CODE_OAUTH_TOKEN"] = key
+    except Exception as exc:
+        _log("bundled claude setup failed: " + repr(exc))
 
 
 def _read_ollama_url() -> None:
@@ -3413,6 +4563,122 @@ def _ensure_shortcut() -> None:
 _instance_lock = None
 
 
+_HOTKEY = {"name": ""}
+
+
+def _start_hotkey(api_obj) -> None:
+    """Alt+Space from anywhere in Windows (Ctrl+Alt+Space if another program owns Alt+Space): Atlas comes to the
+    front with the message box focused; pressing it again while Atlas is in front minimizes it."""
+    def run():
+        from ctypes import wintypes
+        u = ctypes.windll.user32
+        MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, VK_SPACE, WM_HOTKEY = 0x1, 0x2, 0x4000, 0x20, 0x0312
+        for mods, name in ((MOD_ALT, "Alt+Space"), (MOD_CONTROL | MOD_ALT, "Ctrl+Alt+Space")):
+            if u.RegisterHotKey(None, 1, mods | MOD_NOREPEAT, VK_SPACE):
+                _HOTKEY["name"] = name
+                break
+        else:
+            _log("hotkey: Alt+Space and Ctrl+Alt+Space are both taken")
+            return
+        _log("hotkey: " + _HOTKEY["name"])
+        msg = wintypes.MSG()
+        while u.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            if msg.message == WM_HOTKEY:
+                try:
+                    api_obj._hotkey_pressed()
+                except Exception as exc:
+                    _log("hotkey failed: " + repr(exc))
+    threading.Thread(target=run, daemon=True).start()
+
+
+# ---- "work is done" notifications (Windows toast, like Claude's desktop app) ----
+OPEN_CHAT_FILE = LOG_FILE.parent / "open_chat.txt"   # a clicked notification leaves the chat id here
+TOAST_SCHEME = "atlas-open"
+_TOAST_PS = r"""
+$ErrorActionPreference = 'Stop'
+[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null
+[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] > $null
+$x = New-Object Windows.Data.Xml.Dom.XmlDocument
+$x.LoadXml($env:ATLAS_TOAST_XML)
+$t = New-Object Windows.UI.Notifications.ToastNotification $x
+$t.Tag = $env:ATLAS_TOAST_TAG
+$t.Group = 'atlas'
+[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($env:ATLAS_TOAST_APPID).Show($t)
+"""
+
+
+def _xml(s) -> str:
+    return (str(s).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;"))
+
+
+def _toast_id() -> str:
+    """Own id for notifications: Windows caches the first icon per id; raise the number if the icon changes."""
+    return _app_id() + ".notify2"
+
+
+def _toast_icon() -> Path:
+    """PNG copy of the app icon (same picture as the taskbar), for the notification."""
+    ico = ROOT / "app" / ("aura_pro3.ico" if _theme() == "hermes" else "aura_icon4.ico")
+    png = ROOT / "logs" / ("toast_" + ico.stem + ".png")
+    try:
+        from PIL import Image
+        png.parent.mkdir(exist_ok=True)
+        Image.open(ico).convert("RGBA").save(png)
+    except Exception as exc:
+        _log("notification icon failed: " + repr(exc))
+    return png
+
+
+def _register_toast_identity() -> None:
+    """Name + logo on the notification (an unpackaged app needs its id registered), and the atlas-open: link
+    a clicked notification opens (it starts app.py, which hands the chat to the running Atlas)."""
+    try:
+        import winreg
+        icon = _toast_icon()
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, "Software\\Classes\\AppUserModelId\\" + _toast_id()) as k:
+            winreg.SetValueEx(k, "DisplayName", 0, winreg.REG_SZ, "Atlas")
+            if icon.exists():
+                winreg.SetValueEx(k, "IconUri", 0, winreg.REG_SZ, str(icon))
+            winreg.SetValueEx(k, "IconBackgroundColor", 0, winreg.REG_SZ, "FF060709")
+        exe = sys.executable
+        if exe.lower().endswith("python.exe") and Path(exe[:-10] + "pythonw.exe").exists():
+            exe = exe[:-10] + "pythonw.exe"   # no console window when a notification is clicked
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, "Software\\Classes\\" + TOAST_SCHEME) as k:
+            winreg.SetValueEx(k, "", 0, winreg.REG_SZ, "URL:Atlas chat")
+            winreg.SetValueEx(k, "URL Protocol", 0, winreg.REG_SZ, "")
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, "Software\\Classes\\" + TOAST_SCHEME + "\\shell\\open\\command") as k:
+            winreg.SetValueEx(k, "", 0, winreg.REG_SZ, '"{}" "{}" --open-chat "%1"'.format(exe, ROOT / "app" / "app.py"))
+    except Exception as exc:
+        _log("notification setup failed: " + repr(exc))
+
+
+def _show_toast(sid, title, body) -> None:
+    """One Windows notification: Atlas name + logo on top, the chat title in bold, the start of the answer.
+    Clicking it opens that chat. A newer one for the same chat replaces the older one."""
+    xml = ('<toast activationType="protocol" launch="{l}"><visual><binding template="ToastGeneric">'
+           '<text hint-maxLines="1">{t}</text><text>{b}</text></binding></visual>'
+           '<audio src="ms-winsoundevent:Notification.Default"/></toast>').format(
+        l=_xml(TOAST_SCHEME + ":" + sid), t=_xml(title), b=_xml(body))
+    env = dict(os.environ, ATLAS_TOAST_XML=xml, ATLAS_TOAST_TAG=str(sid)[:16], ATLAS_TOAST_APPID=_toast_id())
+    _out, err, code, _r = no_window.run_capture(
+        ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", _TOAST_PS], 30, env=env)
+    if code:
+        _log("notification failed: " + (err or "")[-400:])
+
+
+def _hand_over_open_chat(argv) -> None:
+    """Started by a clicked notification (--open-chat atlas-open:<id>): leave the chat id for Atlas."""
+    for i, a in enumerate(argv):
+        if a == "--open-chat" and i + 1 < len(argv):
+            sid = argv[i + 1].split(":", 1)[-1].strip().strip("/")
+            if sid.isalnum():
+                try:
+                    OPEN_CHAT_FILE.parent.mkdir(parents=True, exist_ok=True)
+                    OPEN_CHAT_FILE.write_text(sid, encoding="utf-8")
+                except OSError:
+                    pass
+
+
 def _already_running() -> bool:
     """One Atlas per install folder: if it is open already, bring that window to the front and say so."""
     global _instance_lock
@@ -3441,12 +4707,15 @@ def main() -> None:
 
     updated = _wait_for_old_aura(sys.argv[1:])  # after an update: let the old window close first
     os.environ.setdefault("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", "--autoplay-policy=no-user-gesture-required")  # videos may start without a click
+    _hand_over_open_chat(sys.argv[1:])
     if _already_running():
         return
     try:
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(_app_id())  # before any window exists
     except Exception:
         pass
+    _use_bundled_claude()
+    threading.Thread(target=_check_login_at_start, daemon=True).start()
     for folder in (CHATS_DIR, LOG_FILE.parent):  # a fresh install has neither
         try:
             folder.mkdir(parents=True, exist_ok=True)
@@ -3461,12 +4730,21 @@ def main() -> None:
     if updated:
         api_obj._updated_to = _local_version()
         _log("started after update, v" + api_obj._updated_to)
+    note = ROOT / "logs" / "updated_to.txt"   # installed while closing last time
+    if note.exists():
+        if (_read_text(note) or "").strip() == _local_version():
+            api_obj._updated_to = _local_version()
+        _unlink(note)
     _keep_links_inside(api_obj)
     try:
         api_obj._ctl_srv = _start_control(api_obj)
     except Exception as exc:
         _log("control server failed: " + repr(exc))
 
+    _start_hotkey(api_obj)
+    threading.Thread(target=api_obj._scheduler, daemon=True).start()
+    threading.Thread(target=_register_toast_identity, daemon=True).start()
+    threading.Thread(target=api_obj._open_chat_watch, daemon=True).start()
     api_obj._main_win = webview.create_window(
         "Atlas",
         url=str(ROOT / "app" / ("web_hermes" if _theme() == "hermes" else "web") / "index.html"),
@@ -3483,6 +4761,7 @@ def main() -> None:
         webview.start(_set_window_icon)
     finally:
         api_obj._shutdown()
+        api_obj._install_staged()
         if api_obj._restarting:  # the new Atlas is waiting for this process to end: do not linger
             os._exit(0)
 

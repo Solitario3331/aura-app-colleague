@@ -135,11 +135,28 @@ def list_sessions(d, include_empty=True, with_time=False) -> list:
             mtime_ns = int(f.stat().st_mtime * 1_000_000_000)
             updated = mtime_ns
             created = mtime_ns
-        items.append({"id": sid, "title": data.get("title", "New chat"), "_u": updated, "_c": created})
+        proj = data.get("project") if isinstance(data.get("project"), str) else ""
+        items.append({"id": sid, "title": data.get("title", "New chat"), "_u": updated, "_c": created, "_p": proj,
+                      "_pin": data.get("pinned") is True})
     items.sort(key=lambda x: (x["_u"], x["_c"]), reverse=True)
     if with_time:
-        return [{"id": x["id"], "title": x["title"], "updated": x["_u"]} for x in items]
+        return [{"id": x["id"], "title": x["title"], "updated": x["_u"], "project": x["_p"], "pinned": x["_pin"]}
+                for x in items]
     return [{"id": x["id"], "title": x["title"]} for x in items]
+
+
+def set_project(d, sid: str, name) -> str:
+    """Put a chat in a project (folder). Name: whitespace collapsed, max 40 chars; "" takes it out.
+    Does not change the chat's 'updated' time. Returns the stored name."""
+    _validate_sid(sid)
+    name = " ".join(str(name or "").split())[:40].strip()
+    data = _read(d, sid)
+    if name:
+        data["project"] = name
+    else:
+        data.pop("project", None)
+    _write(d, sid, data)
+    return name
 
 
 def delete_session(d, sid: str) -> bool:

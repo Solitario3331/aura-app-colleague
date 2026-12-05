@@ -66,8 +66,10 @@ SYSTEM = (
 
 
 def extract_code(text: str) -> str:
-    m = re.search(r"```(?:python)?\n(.*?)```", text, re.S)
-    return (m.group(1) if m else text).strip() + "\n"
+    m = re.search(r"```[ \t]*(?:python|py)?[ \t]*\r?\n(.*?)(?:```|\Z)", text, re.S | re.I)  # closing fence may be missing
+    code = m.group(1) if m else text
+    code = re.sub(r"^\s*```[^\n]*\n?|\n?```\s*$", "", code.strip())  # never leave a stray fence line behind
+    return code.strip() + "\n"
 
 
 def ask_qwen(prompt: str, model: str = "", system: str = "") -> str:

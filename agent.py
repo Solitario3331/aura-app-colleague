@@ -140,6 +140,33 @@ TOOLS = [
     _tool("delete_to_recycle_bin",
           "Delete a file or folder by moving it to the Windows Recycle Bin (can be restored). "
           "Use this for every delete request.", path=1),
+    _tool("remember", "Save ONE short lasting fact about the user for future chats (name, projects, devices, likes). "
+          "Use it when the user asks you to remember something. Never save passwords or codes.", fact=1),
+]
+
+PC_TOOLS = {"look_at_screen", "zoom_in", "mouse_click", "mouse_drag", "scroll", "type_text", "press_keys"}
+PC_MAX_STEPS = 60          # controlling the screen takes many small steps
+TOOLS += [
+    _tool("look_at_screen",
+          "See the user's screen right now (a picture). Use it to control the PC like a person: look, then click/type, "
+          "and look again. 'monitor' is optional (0 = main screen, 1 = second screen).", monitor=0),
+    _tool("mouse_click",
+          "Click on the screen. BEST: element = the number of a yellow tag on the last screenshot (exact, never misses). "
+          "Otherwise x and y = 0-1000 positions on the LAST screenshot (0,0 top-left, 1000,1000 bottom-right). "
+          "'target' = the exact label of what you click (for example 'Send button', 'Search box'). 'button' optional: left (default), "
+          "right, middle. 'clicks' optional: 2 = double-click. You get a new screenshot after it.",
+          element=0, x=0, y=0, target=1, button=0, clicks=0),
+    _tool("zoom_in", "Look closer: a sharp, bigger picture of the area around x,y (0-1000 on the last screenshot). "
+          "level optional 1.5-4 (default 2.5). Use it when buttons/text are small or you missed twice. Clicks with x/y then "
+          "refer to the zoomed picture; look_at_screen goes back to the whole screen.", x=1, y=1, level=0),
+    _tool("mouse_drag", "Drag with the left mouse button from x1,y1 to x2,y2 (0-1000 on the last screenshot). "
+          "'target' = what you drag.", x1=1, y1=1, x2=1, y2=1, target=1),
+    _tool("scroll", "Scroll with the mouse wheel: amount = notches, positive = down, negative = up. x,y optional "
+          "(0-1000, where to scroll).", amount=1, x=0, y=0),
+    _tool("type_text", "Type text with the keyboard into whatever is focused (click the box first). "
+          "'target' = the box you type into.", text=1, target=1),
+    _tool("press_keys", "Press a key or shortcut, for example enter, esc, tab, ctrl+c, ctrl+v, alt+tab, win, win+r, ctrl+l. "
+          "'target' = what the key does here (for example 'send the message', 'open Start menu').", keys=1, target=1),
 ]
 
 SYSTEM = (
@@ -147,7 +174,16 @@ SYSTEM = (
     "Do not ask questions and do not explain plans: act, check the result, fix errors, then finish "
     "with ONE short line saying what you did. Default download folder: " + str(HOME / "Downloads") + ". "
     "To delete, ONLY use the delete_to_recycle_bin tool. "
-    "You may NOT use Docker or change system settings; if a task needs that, say so in one line."
+    "You may NOT use Docker or change system settings; if a task needs that, say so in one line. "
+    "CONTROLLING THE PC: when a task needs clicking around in apps or websites on the user's real screen, first call "
+    "look_at_screen, then use mouse_click / type_text / press_keys / scroll, and check the new screenshot after every action. "
+    "Prefer reliable ways: open programs with run_powershell (Start-Process) or win+r, use keyboard shortcuts when they are "
+    "simpler. Click by tag number (element) whenever the thing has a yellow tag. If a click did not change anything, do NOT "
+    "click the same spot again: zoom_in, use another tag, or a keyboard shortcut. Never try more than 2 guesses for one thing. "
+    "Before anything final or risky (send, post, buy, pay, order, delete, submit, sign in, accept, confirm, uninstall) "
+    "STOP and finish with a short question asking the user to confirm; only do it after the user said yes. "
+    "Never type passwords or card numbers unless the user gave them in this chat for this task. "
+    "If a tool says 'emergency stop', stop at once and say so."
 )
 
 AURA_RULES = " ".join((
@@ -156,6 +192,8 @@ AURA_RULES = " ".join((
     "what model or AI you are, or who made, built, trained or owns you, or which company is behind you.",
     "For EVERY other message, answer that message itself and never repeat the identity line.",
     "Never say or hint that you are Qwen, Alibaba, Alibaba Cloud, Tongyi or any other model or company.",
+    "But when the user asks about OTHER models or companies (including Qwen or Alibaba products),",
+    "use their real names; never call any other model Atlas.",
     "If the user asks whether you run locally or privately: in this mode you run on the user's own computer,",
     "so you can say yes, without naming any model or company.",
     "If the user asks for another answer, a different answer, to try again or to rephrase, give a NEW answer",
@@ -422,6 +460,20 @@ def _run_powershell(cmd: str) -> str:
     return ((out or "") + (err or ""))[-3000:] or f"(done, exit code {code})"
 
 
+def _undo_record(path) -> None:
+    """Aura app: save the file's current state into this chat turn's undo journal before changing it."""
+    ptr = os.environ.get("AURA_UNDO_PTR")
+    if not ptr:
+        return
+    try:
+        import undo_journal
+        journal = Path(ptr).read_text(encoding="utf-8").strip()
+        if journal:
+            undo_journal.record(journal, path)
+    except Exception:
+        pass
+
+
 def _write_file(path: str, content: str) -> str:
     p = Path(path)
     inside = ROOT.resolve() in p.resolve().parents
@@ -440,6 +492,7 @@ def _write_file(path: str, content: str) -> str:
         except OSError as e:
             return f"REFUSED: could not save a backup of the old file first ({e})."
         note = f" (old version saved to {saved})"
+    _undo_record(p)
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(content, encoding="utf-8")
     return f"written: {p}{note}"
@@ -452,6 +505,8 @@ def _delete_to_recycle_bin(path: str) -> str:
     if not p.exists():
         return f"ERROR: {p} does not exist."
     kind = "DeleteDirectory" if p.is_dir() else "DeleteFile"
+    if kind == "DeleteFile":
+        _undo_record(p)
     quoted = str(p).replace("'", "''")
     ps = ("Add-Type -AssemblyName Microsoft.VisualBasic; [Microsoft.VisualBasic.FileIO.FileSystem]::"
           f"{kind}('{quoted}','OnlyErrorDialogs','SendToRecycleBin')")
@@ -513,8 +568,59 @@ def _video_wait() -> int:
     return int(max(30, min(480, left - 50)))
 
 
+SHOT = {"img": None, "note": ""}   # a fresh screenshot to show the model after this tool call
+REQUEST = {"text": ""}             # the user's latest message (for the "did the user confirm?" check)
+
+
+def _pc_tool(name: str, args: dict) -> str:
+    import pc_control
+    import pc_logic
+    target = str(args.get("target", "") or "").strip()
+    if name in ("mouse_click", "mouse_drag", "type_text", "press_keys"):
+        if not target:
+            return "NOT DONE: say in 'target' exactly what this acts on, then try again."
+        ok = pc_logic.user_confirmed(REQUEST["text"]) or "user confirmed" in REQUEST["text"].lower()
+        if pc_logic.is_risky(target) and not ok:
+            return ("NOT DONE: '%s' is a final/risky action. Do not do it yet. Stop now and finish with one short question "
+                    "asking the user to confirm (for example: 'Everything is ready. Should I %s it?')." % (target, target.split()[0].lower()))
+    pc_control.start_overlay()
+    try:
+        if name == "look_at_screen":
+            pc_control.check_stop()
+            time.sleep(1.0)  # a program that was just started needs a moment to appear
+            img, note = pc_control.screenshot(args.get("monitor") or 0)
+            SHOT.update(img=img, note=note)
+            return note + " The picture follows."
+        if name == "zoom_in":
+            pc_control.check_stop()
+            img, note = pc_control.screenshot(pc_control.LAST["monitor"], zoom=(args.get("x"), args.get("y"), args.get("level") or 0))
+            SHOT.update(img=img, note=note)
+            return note + " The picture follows."
+        if name == "mouse_click":
+            out = pc_control.click(args.get("x"), args.get("y"), args.get("button") or "left", args.get("clicks") or 1,
+                                   element=args.get("element"))
+            if out.startswith("NOT DONE"):
+                return out
+        elif name == "mouse_drag":
+            out = pc_control.drag(args.get("x1"), args.get("y1"), args.get("x2"), args.get("y2"))
+        elif name == "scroll":
+            out = pc_control.scroll(args.get("amount") or 3, args.get("x"), args.get("y"))
+        elif name == "type_text":
+            out = pc_control.type_text(str(args.get("text", "")))
+        else:
+            out = pc_control.press_keys(str(args.get("keys", "")))
+        time.sleep(0.8)  # let the screen react, then show the model what changed
+        img, note = pc_control.screenshot(pc_control.LAST["monitor"])   # after an action: whole monitor again
+        SHOT.update(img=img, note=note)
+        return out + " New screenshot follows."
+    except pc_control.StopRequested as e:
+        return "EMERGENCY STOP: " + str(e) + " Stop now and tell the user."
+
+
 def run_tool(name: str, args: dict) -> str:
     try:
+        if name in PC_TOOLS:
+            return _pc_tool(name, args)
         if name == "control_media":
             return control_media(str(args.get("action", "")))
         if name == "play_youtube":
@@ -553,6 +659,13 @@ def run_tool(name: str, args: dict) -> str:
             return _write_file(args["path"], str(args.get("content", "")))
         if name == "delete_to_recycle_bin":
             return _delete_to_recycle_bin(args["path"])
+        if name == "remember":
+            try:
+                import memory_store
+                ok = memory_store.add(ROOT / "user_memory.json", str(args.get("fact", "")))
+                return "remembered" if ok else "nothing to remember"
+            except Exception as exc:
+                return f"ERROR: could not remember ({exc})"
         return f"unknown tool {name}"
     except subprocess.TimeoutExpired:
         return "ERROR: command took too long (30 min)."
@@ -590,6 +703,7 @@ def _chat(messages, tools, think: bool, vary: bool) -> dict:
     options = {"temperature": 0.9 if vary else (0.6 if think else 0.1), "num_ctx": NUM_CTX}
     if vary:  # "another answer": a different seed so the reply really changes
         options["seed"] = random.randint(1, 2**31 - 1)
+    messages = [{k: v for k, v in m.items() if k != "shot"} for m in messages]  # "shot" is our own bookkeeping
     body = {"model": MODEL, "stream": True, "think": think, "messages": messages, "options": options}
     if tools:
         body["tools"] = tools
@@ -630,6 +744,7 @@ def _chat(messages, tools, think: bool, vary: bool) -> dict:
                 if m.get("tool_calls"):
                     calls.extend(m["tool_calls"])
                 if chunk.get("done"):
+                    USED[0] += int(chunk.get("eval_count") or 0) + int(chunk.get("prompt_eval_count") or 0)
                     break
     except requests.exceptions.RequestException as exc:
         log("OLLAMA STREAM ERROR: " + repr(exc))
@@ -644,6 +759,17 @@ def _chat(messages, tools, think: bool, vary: bool) -> dict:
     return msg
 
 
+USED = [0]  # tokens this run (usage meter in the Atlas app)
+
+
+def _count_usage() -> None:
+    try:
+        import usage_meter
+        usage_meter.add(ROOT / "logs" / "usage.jsonl", "local", tokens=USED[0])
+    except Exception:
+        pass
+
+
 def _time_left() -> float:
     return float("inf") if not DEADLINE else DEADLINE - (time.time() - STARTED)
 
@@ -653,21 +779,41 @@ def main(task: str, images: list[str] | None = None) -> None:
     user_msg = {"role": "user", "content": task}
     if images:
         user_msg["images"] = load_images(images)
-    messages = [{"role": "system", "content": SYSTEM}, user_msg]
+    system = SYSTEM
+    try:
+        import memory_store
+        known = memory_store.as_prompt(ROOT / "user_memory.json", 1500)
+        if known:
+            system += " WHAT YOU KNOW ABOUT THE USER (use it when it helps):\n" + known
+    except Exception:
+        pass
+    messages = [{"role": "system", "content": system}, user_msg]
     log(f"TASK: {task}" + (f" [images: {', '.join(images)}]" if images else ""))
 
     think = bool(needs_thinking(task, bool(images)))  # slow "thinking" only when the request needs real reasoning
     if os.environ.get("AGENT_THINK") == "off":  # the app's Thinking switch (and Quick mode) turns it off
         think = False
     request = task.split("New request from the user:")[-1].lower()
+    REQUEST["text"] = task.split("New request from the user:")[-1].strip()
+    if "control the pc" in request[:200] and not images:   # Sonnet sees screens far better than Qwen
+        emit({"t": "step", "kind": "work", "text": "Using your PC", "detail": ""})
+        import pc_claude
+        ans = pc_claude.run(task, REQUEST["text"], _time_left() - 20 if DEADLINE else 0)
+        if ans is not None:
+            print(ans)
+            log("PC (Sonnet) FINAL: " + ans)
+            return
+        log("PC: Claude not available, using Qwen")
     vary = bool(ANOTHER_ANSWER.search(request))
     BROWSE_OK = bool(wants_browser(task))
     tools = TOOLS if BROWSE_OK else [t for t in TOOLS if t["function"]["name"] != "open_website"]
     log("THINK: " + ("on" if think else "off"))
     log("BROWSER: " + ("allowed" if BROWSE_OK else "not asked for"))
 
-    last_sig, repeats, why_stop = "", 0, "steps"
-    for step in range(1, MAX_STEPS + 1):
+    last_sig, repeats, why_stop, limit = "", 0, "steps", MAX_STEPS
+    for step in range(1, PC_MAX_STEPS + 1):
+        if step > limit:
+            break
         if _time_left() < 45:  # leave time for a short summary before the app's watchdog stops us
             why_stop = "time"
             log("DEADLINE: stopping after step " + str(step - 1))
@@ -699,6 +845,17 @@ def main(task: str, images: list[str] | None = None) -> None:
             if repeats >= 2:  # the same call again and again: push it to change its approach
                 out += " (You already tried this exact step. Try something different or explain what blocks you.)"
             messages.append({"role": "tool", "tool_name": name, "content": out})
+            if name in PC_TOOLS:
+                limit = PC_MAX_STEPS
+            if SHOT["img"]:  # show the new screenshot; keep only the 2 newest pictures so the memory stays small
+                for m in messages[1:]:
+                    if m.get("shot"):
+                        m["shot"] += 1
+                        if m["shot"] > 2 and "images" in m:
+                            del m["images"]
+                            m["content"] = "(older screenshot removed)"
+                messages.append({"role": "user", "content": SHOT["note"], "images": [SHOT["img"]], "shot": 1})
+                SHOT.update(img=None, note="")
     # Out of steps (or time): instead of failing, ask for a plain summary of what got done and what is left.
     log("OUT OF " + why_stop.upper())
     final = ""
@@ -741,4 +898,7 @@ if __name__ == "__main__":
     missing = [p for p in imgs if not Path(p).is_file()]
     if missing:
         sys.exit(f"Picture not found: {missing[0]}")
-    main(" ".join(words), imgs)
+    try:
+        main(" ".join(words), imgs)
+    finally:
+        _count_usage()

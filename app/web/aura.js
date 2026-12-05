@@ -383,6 +383,7 @@
   /* ---------- message actions: copy, reply (quote), edit (your messages), try again (last answer) ---------- */
   var editing = false;
   var ICO = {
+    speak: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9.5h3.5L12 5.5v13l-4.5-4H4z"/><path d="M15.5 9a4 4 0 0 1 0 6M18 6.5a7.5 7.5 0 0 1 0 11"/></svg>',
     copy: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="8.5" y="8.5" width="11" height="11" rx="2"/><path d="M15.5 8.5V6a1.5 1.5 0 0 0-1.5-1.5H6A1.5 1.5 0 0 0 4.5 6v8A1.5 1.5 0 0 0 6 15.5h2.5"/></svg>',
     ok: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>',
     reply: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 6L4 12l6 6"/><path d="M4 12h9a7 7 0 0 1 7 7"/></svg>',
@@ -403,8 +404,7 @@
   function quoteReply(b) {
     var t = rawOf(b).replace(/\s+/g, " ").trim();
     if (!t) return;
-    if (t.length > 160) t = t.slice(0, 157) + "...";
-    putInInput("Re: “" + t + "”\n");
+    quoteAdd(t);
   }
   function editMessage(b) {
     if (busy) { toast("Wait for Atlas to finish first, or press Stop."); return; }
@@ -420,9 +420,33 @@
     send();
     input.value = draft; autoGrow();
   }
+  /* ---- Voice: read answers aloud (Windows voices) ---- */
+  var speakingEl = null;
+  function speakPlain(text) {
+    return String(text || "").replace(/```[\s\S]*?```/g, " (code) ").replace(/`([^`]*)`/g, "$1").replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1")
+      .replace(/[#*_>~|]+/g, " ").replace(/https?:\/\/\S+/g, "a link").replace(/\s+/g, " ").trim();
+  }
+  function speakStop() {
+    try { window.speechSynthesis.cancel(); } catch (e) { /* ignore */ }
+    if (speakingEl) speakingEl.classList.remove("speaking");
+    speakingEl = null;
+  }
+  function speakText(text, btn) {
+    if (!window.speechSynthesis) { toast("Reading aloud is not available on this PC."); return; }
+    var was = speakingEl === btn && btn;
+    speakStop();
+    if (was) return; // pressing the same speaker again stops it
+    var u = new SpeechSynthesisUtterance(speakPlain(text).slice(0, 8000));
+    u.rate = 1.03;
+    if (btn) { speakingEl = btn; btn.classList.add("speaking"); }
+    u.onend = u.onerror = function () { if (speakingEl === btn) speakStop(); };
+    window.speechSynthesis.speak(u);
+  }
   function extraActions(acts, b, role) {
+    if (role !== "user") { var sp = actBtn("speak", "Read aloud", ICO.speak, function () { speakText(rawOf(b), sp); }); acts.appendChild(sp); }
     acts.appendChild(actBtn("reply", "Reply to this message", ICO.reply, function () { quoteReply(b); }));
     if (role === "user") acts.appendChild(actBtn("edit", "Edit and send again", ICO.edit, function () { editMessage(b); }));
+    if (role === "user") acts.appendChild(actBtn("savetpl", "Save as a reusable prompt", '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 4h10v16l-5-4-5 4z"/></svg>', function () { saveAsTemplate(rawOf(b)); }));
     else acts.appendChild(actBtn("regen", "Try again (another answer)", ICO.redo, tryAgain));
   }
   function ownCopy(b) {
@@ -506,31 +530,53 @@
     if (!txt) { selHide(); return; }
     var r = s.getRangeAt(0), n = r.commonAncestorContainer;
     n = n.nodeType === 1 ? n : n.parentNode;
-    var bub = n && n.closest ? n.closest(".bubble") : null;
-    if (!bub || !messagesEl.contains(bub)) { selHide(); return; }
+    var bub = n && n.closest ? n.closest(".bubble, .sp-ans") : null;
+    if (!bub || !(messagesEl.contains(bub) || (sp && sp.contains(bub)))) { selHide(); return; }
     selText = txt;
-    if (!selBtn) {
-      selBtn = document.createElement("button"); selBtn.type = "button"; selBtn.className = "sel-reply";
-      selBtn.setAttribute("aria-label", "Reply to the selected text");
-      selBtn.innerHTML = ICO.reply + "<span>Reply</span>";
+    if (!selBtn) { // Quote | Ask on the side (like Claude)
+      selBtn = document.createElement("div"); selBtn.className = "sel-bar"; selBtn.setAttribute("role", "toolbar"); selBtn.setAttribute("aria-label", "Selected text");
+      selBtn.innerHTML = '<button type="button" class="sb-quote" title="Quote it in your next message">' + SP_ICO.quote + '<span>Quote</span></button>' +
+        '<i class="sb-sep" aria-hidden="true"></i><button type="button" class="sb-ask" title="Ask about it on the side, without interrupting">' + SP_ICO.ask + '<span>Ask on the side</span></button>';
       selBtn.addEventListener("mousedown", function (e) { e.preventDefault(); }); /* keep the selection alive */
-      selBtn.addEventListener("click", function () {
+      selBtn.querySelector(".sb-quote").addEventListener("click", function () {
         var t = selText; if (!t) return;
-        if (t.length > 300) t = t.slice(0, 297) + "...";
-        var d = input.value;
-        selHide();
-        try { window.getSelection().removeAllRanges(); } catch (x) { /* ignore */ }
-        putInInput("Re: “" + t + "”\n" + d);
+        selHide(); try { window.getSelection().removeAllRanges(); } catch (x) { /* ignore */ }
+        quoteAdd(t);
+      });
+      selBtn.querySelector(".sb-ask").addEventListener("click", function () {
+        var t = selText; if (!t) return;
+        selHide(); try { window.getSelection().removeAllRanges(); } catch (x) { /* ignore */ }
+        sideOpen({ quote: t });
       });
       document.body.appendChild(selBtn);
     }
-    var rect = r.getBoundingClientRect(), w = selBtn.offsetWidth || 74;
-    var top = rect.top - 38; if (top < 8) top = rect.bottom + 8;
-    var left = Math.max(8, Math.min(window.innerWidth - w - 8, rect.left + rect.width / 2 - w / 2));
+    /* above the first selected line; no room there (title bar) -> below the last line; always inside the window */
+    var rects = r.getClientRects(), first = rects[0] || r.getBoundingClientRect(), last = rects[rects.length - 1] || first;
+    var w = selBtn.offsetWidth || 220, h = selBtn.offsetHeight || 36, gap = 8;
+    var strip = parseFloat(getComputedStyle(document.body).getPropertyValue("--strip")) || 0;
+    var minTop = strip + gap, maxTop = window.innerHeight - h - gap;
+    var top = first.top - h - gap, cx = first.left + first.width / 2;
+    if (top < minTop) { top = last.bottom + gap; cx = last.left + last.width / 2; }
+    top = Math.max(minTop, Math.min(maxTop, top));
+    var left = Math.max(gap, Math.min(window.innerWidth - w - gap, cx - w / 2));
     selBtn.style.top = Math.round(top) + "px"; selBtn.style.left = Math.round(left) + "px";
   }
   document.addEventListener("mouseup", function () { setTimeout(selCheck, 0); });
   document.addEventListener("keyup", function (e) { if (e.shiftKey || e.key === "Escape") setTimeout(selCheck, 0); });
+  document.addEventListener("keydown", function (e) { // selection bar by keyboard: Esc hides it, Tab enters it, arrows move inside
+    if (!selBtn) return;
+    if (e.key === "Escape") {
+      e.preventDefault(); e.stopPropagation();
+      selHide(); try { window.getSelection().removeAllRanges(); } catch (x) { /* ignore */ }
+      return;
+    }
+    var ae = document.activeElement, inBar = selBtn.contains(ae), bs = selBtn.querySelectorAll("button");
+    if (e.key === "Tab" && !e.shiftKey && !inBar && (!ae || ae === document.body || (ae.closest && ae.closest(".bubble, .sp-ans")))) {
+      e.preventDefault(); bs[0].focus();
+    } else if (inBar && (e.key === "ArrowLeft" || e.key === "ArrowRight")) {
+      e.preventDefault(); bs[ae === bs[0] ? 1 : 0].focus();
+    }
+  }, true);
   messagesEl.addEventListener("scroll", selHide, { passive: true });
   window.addEventListener("resize", selHide);
 
@@ -547,6 +593,7 @@
     var b = document.createElement("div");
     b.className = "bubble" + (kind ? " " + kind : "");
     if (role === "assistant" && !kind) renderRich(b, text); else b.textContent = text;
+    if (role === "user" && !kind) userQuotes(b, text);
     wrap.appendChild(b);
     if (!kind) {
       var acts = document.createElement("div"); acts.className = "msg-actions";
@@ -566,7 +613,7 @@
   /* Status line like Claude's: animated symbol, shimmering word that fits the phase, live timer. */
   var GLYPHS = ["·", "✢", "✳", "✶", "✻", "✽", "✻", "✶", "✳", "✢"];
   var STATUS = {
-    think:  { seq: false, words: ["Thinking"] },
+    think:  { seq: false, words: ["Honing", "Pondering", "Mulling", "Musing", "Simmering", "Brewing", "Cooking", "Weaving", "Sketching", "Untangling", "Percolating", "Noodling", "Crafting", "Tinkering", "Conjuring", "Distilling", "Ruminating", "Churning", "Forging", "Marinating", "Spinning up", "Connecting dots"] },   // like Claude Code: a new word every ~3 s
     look:   { seq: false, words: ["Looking at the picture"] },
     read:   { seq: false, words: ["Reading files"] },
     search: { seq: false, words: ["Searching"] },
@@ -639,6 +686,11 @@
                    wait: "Waiting for the other chat", stop: "Stopping", big: "Working on the project", polish: "Polishing" };
   var PG_FILLER = /^(working on (it|this)|completed a task|on it)\.*$/i, PG_MAX = 12, pgSeq = 0;
   function fmtSecs(s) { return s < 60 ? s + " s" : Math.floor(s / 60) + " min " + (s % 60) + " s"; }
+  var PG_VERBS = ["Honing", "Pondering", "Mulling", "Musing", "Simmering", "Brewing", "Cooking", "Weaving", "Sketching", "Untangling", "Percolating", "Noodling", "Crafting", "Tinkering", "Conjuring", "Distilling", "Ruminating", "Churning", "Forging", "Marinating", "Spinning up", "Connecting dots"], pgVerbAt = Math.floor(Math.random() * PG_VERBS.length), pgVerbT = 0;
+  function pgVerb() {
+    var now = Date.now(); if (now - pgVerbT > 3000) { pgVerbT = now; pgVerbAt = (pgVerbAt + 1) % PG_VERBS.length; }
+    return PG_VERBS[pgVerbAt];
+  }
   function startProgress(phase, sinceMs) {
     messagesEl.querySelectorAll(".working, .progress.live").forEach(function (o) { o.remove(); }); // never show two
     var w = document.createElement("div"); w.className = "progress live";
@@ -663,7 +715,7 @@
     var t0 = Date.now() - (sinceMs || 0), gi = 4, ticks = 0;
     function secs() { return Math.floor((Date.now() - t0) / 1000); }
     function paint() {
-      var txt = showStep ? latest : ((cur === "think" && thinkIsOff()) ? "Working" : PG_PHASE[cur]) + "…";
+      var txt = showStep ? latest : ((cur === "think" && thinkIsOff()) ? "Working" : (cur === "think" ? pgVerb() : PG_PHASE[cur])) + "…";
       if (t.textContent !== txt) t.textContent = txt;
     }
     function meta() {
@@ -673,7 +725,7 @@
     paint(); meta();
     var timer = setInterval(function () {
       if (!calmMotion) { gi = (gi + 1) % GLYPHS.length; g.textContent = GLYPHS[gi]; }
-      if (calmMotion || ++ticks % 7 === 0) meta();
+      if (calmMotion || ++ticks % 7 === 0) { meta(); if (!showStep && cur === "think") paint(); }
     }, calmMotion ? 1000 : 140);
     return {
       el: w,
@@ -714,7 +766,7 @@
   function paintBusy() {
     busy = !!(currentId && running[currentId]);
     var mine = !!(busy && view && view.sid === currentId);
-    sendBtn.disabled = busy;
+    sendBtn.disabled = false; // while busy, Send queues the message
     stopFn = mine ? view.stop : null;
     document.body.classList.toggle("can-stop", mine);
     document.body.classList.toggle("busy", busy);
@@ -741,15 +793,33 @@
   }
   /* Which chats work right now on the Python side: dots in the chat list, and a safety net if the open
      chat's answer finished without the page noticing (it then reloads the chat, which shows the answer). */
+  var RUN_WORDS = { think: "Thinking", look: "Looking at the picture", write: "Writing the answer", read: "Reading files", search: "Searching",
+                    edit: "Editing files", run: "Running a command", build: "Building and testing", web: "Looking it up", plan: "Planning",
+                    work: "Working", wait: "Waiting for the other chat", stop: "Stopping", big: "Working on the project", polish: "Polishing" };
+  var busyInfo = {};
+  function subText(sid) {
+    var i = busyInfo[sid]; if (!i) return "";
+    var t = (i.step || "") || RUN_WORDS[i.phase] || "Working";
+    t = t.replace(/\.+$/, "");
+    var s = i.secs || 0, time = s < 60 ? s + "s" : Math.floor(s / 60) + "m " + (s % 60) + "s";
+    return t + " · " + time + (i.bg > 0 ? " · background job" : "");
+  }
+  function paintRunSubs() {
+    Array.prototype.forEach.call($("sessionList").querySelectorAll(".session"), function (r) {
+      var sub = r.querySelector(".run-sub"), txt = running[r.dataset.id] ? subText(r.dataset.id) : "";
+      if (!txt) { if (sub) sub.remove(); return; }
+      if (!sub) { sub = document.createElement("small"); sub.className = "run-sub"; r.appendChild(sub); }
+      if (sub.textContent !== txt) sub.textContent = txt;
+    });
+  }
   function pollBusy() {
-    api.busy_chats().then(function (list) {
-      var now = {};
-      (list || []).forEach(function (id) { now[id] = true; });
+    (api.busy_info ? api.busy_info() : api.busy_chats().then(function (l) { var o = {}; (l || []).forEach(function (id) { o[id] = {}; }); return o; })).then(function (info) {
+      var now = info || {}; busyInfo = now;
       Object.keys(running).forEach(function (id) { if (!now[id] && !(view && view.sid === id)) delete running[id]; });
       Object.keys(now).forEach(function (id) { running[id] = true; });
       if (view && view.live && !now[view.sid]) { if (++view.lost >= 3) view.resync(); }
       else if (view) view.lost = 0;
-      paintRunDots(); paintBusy();
+      paintRunDots(); paintRunSubs(); paintBusy();
     }).catch(noop).then(function () { setTimeout(pollBusy, 2000); });
   }
 
@@ -774,16 +844,73 @@
     del.title = "Delete chat";
     del.setAttribute("aria-label", "Delete chat " + title);
     del.addEventListener("click", function (e) { e.stopPropagation(); deleteChat(s); });
+    if (s.pinned) { row.classList.add("pinned"); span.insertAdjacentHTML("afterbegin", ICO_PIN.replace("<svg ", '<svg class="pin-mark" ')); }
     row.appendChild(span);
     row.appendChild(dot);
+    row.appendChild(rowBtn("pin-b", s.pinned ? "Unpin chat" : "Pin chat to the top", ICO_PIN, function () { pinChat(s); }));
+    row.appendChild(rowBtn("ren-b", "Rename chat (F2)", ICO_REN, function () { renameInline(row, span, s); }));
     row.appendChild(del);
+    if (working && subText(s.id)) { var sb = document.createElement("small"); sb.className = "run-sub"; sb.textContent = subText(s.id); row.appendChild(sb); }
+    row.addEventListener("dblclick", function (e) { if (s.id === currentId && !row.classList.contains("renaming")) { e.preventDefault(); renameInline(row, span, s); } });
     row.addEventListener("click", function () { if (s.id !== currentId) openSession(s.id); });
     row.addEventListener("keydown", function (e) {
       if (e.target === row && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); row.click(); }
+      if (e.target === row && e.key === "F2") { e.preventDefault(); renameInline(row, span, s); }
     });
     return row;
   }
+  /* ---------- pin + rename chats ---------- */
+  var renamingId = null;
+  var ICO_PIN = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 4h6l-1 5 3 3v2H7v-2l3-3zM12 14v6"/></svg>';
+  var ICO_REN = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20l4.5-1 10-10a2.1 2.1 0 0 0-3-3l-10 10z"/></svg>';
+  function rowBtn(cls, label, svg, fn) {
+    var b = document.createElement("button"); b.type = "button"; b.className = "row-act " + cls; b.title = label; b.setAttribute("aria-label", label);
+    b.innerHTML = svg; b.addEventListener("click", function (e) { e.stopPropagation(); fn(); });
+    return b;
+  }
+  function curSession() { return sessions.filter(function (x) { return x.id === currentId; })[0] || null; }
+  function pinChat(s) {
+    if (!api || !api.set_pinned) { toast("One moment, still loading."); return; }
+    api.set_pinned(s.id, !s.pinned).then(function (r) {
+      if (!r || !r.ok) { toast("Could not pin this chat."); return; }
+      toast(r.pinned ? "Pinned to the top." : "Unpinned.");
+      refreshSessions();
+    }).catch(function () { toast("Could not pin this chat."); });
+  }
+  function renameChat(sid, name) {
+    if (!api || !api.rename_chat) { toast("One moment, still loading."); return Promise.resolve(false); }
+    return api.rename_chat(sid, name).then(function (r) {
+      if (!r || !r.ok) { toast((r && r.status) || "Could not rename the chat."); renderSessions(); return false; }
+      return refreshSessions().then(function () { return true; });
+    }).catch(function () { toast("Could not rename the chat."); renderSessions(); return false; });
+  }
+  function renameInline(row, span, s) {
+    if (!api || !api.rename_chat || renamingId) return;
+    renamingId = s.id;
+    var box = document.createElement("input");
+    box.type = "text"; box.className = "ren-input"; box.value = s.title || ""; box.maxLength = 60; box.spellcheck = false;
+    box.setAttribute("aria-label", "New name for this chat");
+    span.hidden = true; row.classList.add("renaming");
+    row.insertBefore(box, span.nextSibling);
+    var done = false;
+    function finish(save) {
+      if (done) return;
+      done = true; renamingId = null;
+      var v = box.value.replace(/\s+/g, " ").trim();
+      if (save && v && v !== s.title) renameChat(s.id, v); else renderSessions();
+    }
+    box.addEventListener("keydown", function (e) {
+      e.stopPropagation();
+      if (e.key === "Enter") { e.preventDefault(); finish(true); }
+      else if (e.key === "Escape") { e.preventDefault(); finish(false); }
+    });
+    box.addEventListener("blur", function () { finish(true); });
+    box.addEventListener("click", function (e) { e.stopPropagation(); });
+    box.addEventListener("dblclick", function (e) { e.stopPropagation(); });
+    box.focus(); box.select();
+  }
   function renderSessions() {
+    if (renamingId) return; // never rebuild the list under the rename box
     var list = $("sessionList"), frag = document.createDocumentFragment();
     var lbl = document.querySelector(".side-label");
     if (lbl) lbl.textContent = "Chats";
@@ -792,9 +919,10 @@
       e.className = "empty"; e.textContent = "No chats yet";
       frag.appendChild(e);
     } else {
-      var visible = showAllChats ? sessions : sessions.slice(0, RECENT);
+      var pins = sessions.filter(function (x) { return x.pinned; }), rest = sessions.filter(function (x) { return !x.pinned; });
+      var visible = pins.concat(showAllChats ? rest : rest.slice(0, RECENT));
       if (!showAllChats) { // keep the open chat visible even if it is an older one
-        for (var k = RECENT; k < sessions.length; k++) if (sessions[k].id === currentId) { visible = visible.concat([sessions[k]]); break; }
+        for (var k = RECENT; k < rest.length; k++) if (rest[k].id === currentId) { visible = visible.concat([rest[k]]); break; }
       }
       visible.forEach(function (s) { frag.appendChild(sessionRow(s)); });
       if (sessions.length > 0) frag.appendChild(moreButton(list));
@@ -838,7 +966,14 @@
   function histRender() {
     if (!hvw) return;
     var q = hvw.q.value.trim().toLowerCase(), list = hvw.list;
-    var rows = sessions.filter(function (s) { return !q || (s.title || "").toLowerCase().indexOf(q) >= 0; });
+    var hits = (hvw.hitsQ === q && hvw.hits) || {};
+    projPaint();
+    var pf = projFilter;
+    var rows = sessions.filter(function (s) {
+      if (pf === NOPROJ ? s.project : (pf && s.project !== pf)) return false;
+      return !q || (s.title || "").toLowerCase().indexOf(q) >= 0 || hits[s.id];
+    });
+    rows = rows.filter(function (x) { return x.pinned; }).concat(rows.filter(function (x) { return !x.pinned; }));
     hvw.count.textContent = q ? rows.length + " of " + sessions.length + " chats" : sessions.length + (sessions.length === 1 ? " chat" : " chats");
     list.textContent = "";
     if (!rows.length) {
@@ -848,7 +983,7 @@
     }
     var lastGroup = "";
     rows.forEach(function (s, i) {
-      var title = s.title || "New chat", ms = s.updated ? s.updated / 1e6 : 0, g = histGroup(ms);
+      var title = s.title || "New chat", ms = s.updated ? s.updated / 1e6 : 0, g = s.pinned ? "Pinned" : histGroup(ms);
       if (g !== lastGroup) {
         lastGroup = g;
         var gh = document.createElement("div"); gh.className = "hv-group"; gh.textContent = g; list.appendChild(gh);
@@ -862,8 +997,27 @@
       var tm = document.createElement("span"); tm.className = "hv-time";
       tm.textContent = ms ? "Last message " + ago(ms) : "";
       main.appendChild(t); main.appendChild(tm);
+      if (s.project) { var tg = document.createElement("span"); tg.className = "hv-tag"; tg.textContent = s.project; main.appendChild(tg); }
+      if (q && hits[s.id]) { var sn = document.createElement("span"); sn.className = "hv-snip"; sn.textContent = hits[s.id]; main.appendChild(sn); }
       r.appendChild(main);
       if (running[s.id]) { var dot = document.createElement("i"); dot.className = "hv-dot"; dot.title = "Atlas is working on this chat"; r.appendChild(dot); }
+      var mv = document.createElement("button"); mv.type = "button"; mv.className = "hv-mv"; mv.title = "Move to a project";
+      mv.setAttribute("aria-label", "Move " + title + " to a project");
+      mv.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2h7a2 2 0 0 1 2 2v7.5a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/></svg>';
+      mv.addEventListener("click", function (ev) { ev.stopPropagation(); askProject(s.id, s.project); });
+      r.appendChild(mv);
+      var pn = document.createElement("button"); pn.type = "button"; pn.className = "hv-mv hv-pin" + (s.pinned ? " on" : "");
+      pn.title = s.pinned ? "Unpin" : "Pin to the top"; pn.setAttribute("aria-label", (s.pinned ? "Unpin " : "Pin ") + title); pn.innerHTML = ICO_PIN;
+      pn.addEventListener("click", function (ev) { ev.stopPropagation(); pinChat(s); });
+      r.appendChild(pn);
+      var rn = document.createElement("button"); rn.type = "button"; rn.className = "hv-mv hv-ren"; rn.title = "Rename";
+      rn.setAttribute("aria-label", "Rename " + title); rn.innerHTML = ICO_REN;
+      rn.addEventListener("click", function (ev) {
+        ev.stopPropagation();
+        var v = window.prompt("New name for this chat", title);
+        if (v !== null && v.trim() && v.trim() !== title) renameChat(s.id, v);
+      });
+      r.appendChild(rn);
       var del = document.createElement("button"); del.type = "button"; del.className = "hv-del"; del.textContent = "×";
       del.title = "Delete chat"; del.setAttribute("aria-label", "Delete chat " + title);
       del.addEventListener("click", function (ev) { ev.stopPropagation(); deleteChat(s); });
@@ -874,6 +1028,46 @@
       list.appendChild(r);
     });
   }
+  var NOPROJ = "\u0000none", projFilter = "";
+  function projNames() {
+    var seen = {};
+    sessions.forEach(function (s) { if (s.project) seen[s.project] = 1; });
+    return Object.keys(seen).sort(function (a, b) { return a.toLowerCase() < b.toLowerCase() ? -1 : 1; });
+  }
+  function projPaint() { // the project filter on the history page
+    if (!hvw || !hvw.pf) return;
+    var names = projNames(), sel = hvw.pf;
+    if (projFilter && projFilter !== NOPROJ && names.indexOf(projFilter) < 0) projFilter = "";
+    sel.textContent = "";
+    [["", "All chats"]].concat(names.map(function (n) { return [n, "Project: " + n]; }), names.length ? [[NOPROJ, "No project"]] : [])
+      .forEach(function (o) { var op = document.createElement("option"); op.value = o[0]; op.textContent = o[1]; sel.appendChild(op); });
+    sel.value = projFilter;
+    sel.hidden = !names.length;
+  }
+  function askProject(sid, cur) {
+    if (!api || !sid) return;
+    var names = projNames();
+    var v = window.prompt("Project name for this chat" + (names.length ? " (yours: " + names.join(", ") + ")" : "") +
+      ". Leave empty to take it out of its project.", cur || "");
+    if (v === null) return;
+    api.set_project(sid, v).then(function (r) {
+      toast(r && r.ok ? (r.name ? "Moved to project " + r.name + "." : "Taken out of its project.") : "Could not change the project.");
+      refreshSessions();
+    }).catch(function () { toast("Could not change the project."); });
+  }
+  function histSearch() { // titles filter at once; message text is searched by the app a moment later
+    if (!hvw) return;
+    var q = hvw.q.value.trim().toLowerCase();
+    clearTimeout(hvw.st);
+    histRender();
+    if (!q || !api || !api.search_chats) return;
+    hvw.st = setTimeout(function () {
+      api.search_chats(q).then(function (r) {
+        if (!hvw || hvw.q.value.trim().toLowerCase() !== q) return;
+        hvw.hits = r || {}; hvw.hitsQ = q; histRender();
+      }).catch(function () { /* titles only */ });
+    }, 180);
+  }
   function histOpen() {
     if (hvw) { hvw.q.focus(); return; }
     var main = $("main"); if (!main) return;
@@ -882,12 +1076,19 @@
       '<button type="button" class="hv-x" aria-label="Close history" title="Close (Esc)"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button></div>' +
       '<label class="hv-search"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4 4"/></svg>' +
       '<input class="hv-q" type="text" placeholder="Search your chats..." spellcheck="false" autocomplete="off" aria-label="Search your chats"></label>' +
-      '<div class="hv-count" role="status"></div><div class="hv-list"></div></div>';
+      '<div class="hv-bar"><button type="button" class="set-btn hv-gal">Pictures</button><select class="hv-proj" aria-label="Show project"></select><div class="hv-count" role="status"></div></div><div class="hv-list"></div></div>';
     main.appendChild(el);
-    hvw = { el: el, q: el.querySelector(".hv-q"), list: el.querySelector(".hv-list"), count: el.querySelector(".hv-count") };
+    hvw = { el: el, q: el.querySelector(".hv-q"), list: el.querySelector(".hv-list"), count: el.querySelector(".hv-count"), pf: el.querySelector(".hv-proj") };
+    hvw.pf.value = projFilter;
+    el.querySelector(".hv-gal").addEventListener("click", function () { openGallery(); });
+    hvw.pf.addEventListener("change", function () { projFilter = hvw.pf.value; histRender(); });
     el.querySelector(".hv-x").addEventListener("click", function () { histClose(); });
-    el.querySelector(".hv-new").addEventListener("click", function () { histClose(true); if (api) newChat().then(freshStart); });
-    hvw.q.addEventListener("input", histRender);
+    el.querySelector(".hv-new").addEventListener("click", function () {
+      var proj = projFilter && projFilter !== NOPROJ ? projFilter : "";
+      histClose(true);
+      if (api) newChat().then(function () { freshStart(); if (proj && currentId) api.set_project(currentId, proj).catch(noop); });
+    });
+    hvw.q.addEventListener("input", histSearch);
     el.addEventListener("keydown", function (e) {
       if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
       var items = [hvw.q].concat(Array.prototype.slice.call(hvw.list.querySelectorAll(".hv-row")));
@@ -956,6 +1157,7 @@
     histClose(true);
     if (view) view.detach();
     currentId = id;
+    sideSwitch(id);
     messagesEl.textContent = "";
     messagesEl.classList.add("loading"); // no front-page flash while the chat loads
     stick = true;
@@ -965,12 +1167,93 @@
       if (!data || data.error) { addBubble("assistant", "This chat could not be opened.", "error"); return; }
       (data.messages || []).forEach(showStored);
       if (data.run) attachRun(id, data.run).start(); else setRunning(id, false);
+      qPaint();
       scrollDown(true);
     }).catch(function () {
       if (currentId === id) addBubble("assistant", "This chat could not be opened.", "error");
     }).then(function () { if (currentId === id) messagesEl.classList.remove("loading"); });
   }
   /* ---------- slash commands (like the terminal): type / to see them ---------- */
+  /* ---------- export + saved prompts (templates) ---------- */
+  function exportChatAs(fmt) {
+    if (!api || !currentId) { toast("Open a chat first."); return; }
+    fmt = String(fmt || "").toLowerCase().trim();
+    if (fmt && ["pdf", "word", "docx", "text", "txt"].indexOf(fmt) < 0) { toast("Use /export pdf, /export word or /export text."); return; }
+    api.export_chat(currentId, fmt).then(function (r) { toast((r && r.status) || "Could not save the chat."); })
+      .catch(function () { toast("Could not save the chat."); });
+  }
+  var tpls = [], tplLoaded = false, tplCardBody = null;
+  function tplLoad(force) {
+    if (!api || !api.templates_list || (tplLoaded && !force)) return;
+    tplLoaded = true;
+    api.templates_list().then(function (l) {
+      tpls = l || [];
+      if (slashEl) slashShow();
+      if (tplCardBody) tplPaint();
+    }).catch(function () { tplLoaded = false; });
+  }
+  function tplFind(name) {
+    name = String(name || "").toLowerCase();
+    return tpls.filter(function (t) { return t.name === name; })[0] || null;
+  }
+  function cleanSent(t) { return String(t || "").replace(/^\(edited\) /, "").replace(/\nAttached: [^\n]*$/, "").trim(); }
+  function tplSave(name, text) {
+    if (!api || !api.template_add) { toast("One moment, still loading."); return Promise.resolve(false); }
+    return api.template_add(name, text).then(function (r) {
+      if (!r || !r.ok) { toast((r && r.status) || "Could not save the prompt."); return false; }
+      tpls = r.list || tpls; tplLoaded = true;
+      if (tplCardBody) tplPaint();
+      toast("Saved. Type /" + r.name + " to use it again.");
+      return true;
+    }).catch(function () { toast("Could not save the prompt."); return false; });
+  }
+  function saveAsTemplate(text) {
+    text = cleanSent(text);
+    if (!text) { toast("Nothing to save."); return; }
+    var guess = text.toLowerCase().replace(/[^a-z0-9\s]/g, " ").trim().split(/\s+/).slice(0, 3).join("-");
+    var name = window.prompt("Name for this prompt. Later, type /name to put it in the box again.", guess || "my-prompt");
+    if (name === null) return;
+    tplSave(name, text);
+  }
+  function tplCard() {
+    tplLoad(true);
+    tplCardBody = showCard("Saved prompts", function (b) { b.classList.add("tpl-body"); });
+    tplPaint();
+  }
+  function tplPaint() {
+    var b = tplCardBody;
+    if (!b || !b.isConnected) { tplCardBody = null; return; }
+    b.textContent = "";
+    if (!tpls.length) {
+      var e = document.createElement("div"); e.className = "tpl-empty";
+      e.textContent = "No saved prompts yet. Add one below, or type /save <name> to save your last message.";
+      b.appendChild(e);
+    }
+    tpls.forEach(function (t) {
+      var row = document.createElement("div"); row.className = "tpl-row";
+      var use = document.createElement("button"); use.type = "button"; use.className = "tpl-use"; use.title = "Put this prompt in the box";
+      var n = document.createElement("span"); n.className = "sl-n"; n.textContent = "/" + t.name;
+      var d = document.createElement("span"); d.className = "tpl-txt"; d.textContent = t.text.replace(/\s+/g, " ");
+      use.appendChild(n); use.appendChild(d);
+      use.addEventListener("click", function () { cardClose(); tplCardBody = null; putInInput(t.text); });
+      var x = document.createElement("button"); x.type = "button"; x.className = "tpl-x"; x.textContent = "×";
+      x.title = "Delete this prompt"; x.setAttribute("aria-label", "Delete prompt " + t.name);
+      x.addEventListener("click", function () {
+        api.template_remove(t.name).then(function (r) { tpls = (r && r.list) || tpls; tplPaint(); }).catch(noop);
+      });
+      row.appendChild(use); row.appendChild(x); b.appendChild(row);
+    });
+    var f = document.createElement("form"); f.className = "tpl-form";
+    f.innerHTML = '<input class="tpl-name" type="text" maxlength="30" placeholder="Name, like blog-post" aria-label="Prompt name" spellcheck="false" autocomplete="off">' +
+      '<textarea class="tpl-text" rows="2" maxlength="4000" placeholder="The prompt you want to reuse" aria-label="Prompt text"></textarea>' +
+      '<button type="submit" class="set-btn">Save prompt</button>';
+    f.addEventListener("keydown", function (e) { e.stopPropagation(); if (e.key === "Escape") { cardClose(); tplCardBody = null; focusInput(); } });
+    f.addEventListener("submit", function (e) {
+      e.preventDefault();
+      tplSave(f.querySelector(".tpl-name").value, f.querySelector(".tpl-text").value);
+    });
+    b.appendChild(f);
+  }
   var SLASH = [
     { n: "btw", a: "<question>", d: "Ask a quick side question. Your chat and any running work stay untouched.", args: true },
     { n: "new", al: ["clear"], d: "Start a new chat" },
@@ -978,7 +1261,15 @@
     { n: "think", al: ["effort"], a: "off | low | medium | high", d: "Change how much Atlas thinks", args: true },
     { n: "chats", al: ["resume", "search"], d: "Open your chat history" },
     { n: "copy", d: "Copy Atlas's last answer" },
-    { n: "export", d: "Save this chat as a file" },
+    { n: "project", a: "<name>", d: "Put this chat in a project (empty = take it out)", args: true },
+    { n: "schedule", al: ["remind"], d: "See or add reminders and scheduled tasks" },
+    { n: "pictures", al: ["gallery", "images"], d: "See all pictures Atlas made" },
+    { n: "undo", d: "Undo the file changes of Atlas's last task" },
+    { n: "export", a: "pdf | word | text", d: "Save this chat as PDF, Word or text", args: true },
+    { n: "rename", a: "<new name>", d: "Rename this chat", args: true },
+    { n: "pin", d: "Pin this chat to the top (or unpin it)" },
+    { n: "templates", al: ["prompts", "template"], d: "Your saved prompts: use, add or delete them" },
+    { n: "save", a: "<name>", d: "Save your last message as a reusable prompt", args: true },
     { n: "preview", d: "Open or close the preview" },
     { n: "settings", d: "Open settings" },
     { n: "stop", d: "Stop what Atlas is doing" },
@@ -1033,7 +1324,7 @@
     });
   }
   var SLASH_RUN = {
-    btw: function (q) { btwAsk(q); },
+    btw: function (q) { cardClose(); sideOpen({ ask: q }); },
     "new": function () { if (!api) { toast("One moment, still loading."); return; } newChat().then(freshStart); },
     mode: function (arg) {
       var id = { aura: "claude", quick: "auto", local: "qwen", polish: "polish" }[String(arg).toLowerCase()], picked = null;
@@ -1051,14 +1342,40 @@
       paintThink(); pushThink(); toast("Thinking: " + lv + ".");
     },
     chats: function () { histOpen(); },
+    project: function (arg) {
+      if (!api || !currentId) { toast("Open a chat first."); return; }
+      api.set_project(currentId, arg || "").then(function (r) {
+        toast(r && r.ok ? (r.name ? "This chat is now in project " + r.name + "." : "This chat is in no project.") : "Could not change the project.");
+        refreshSessions();
+      }).catch(noop);
+    },
+    schedule: function () { openSettings(); setTimeout(function () { var s = document.getElementById("setSched"); if (s) s.scrollIntoView({ block: "center" }); }, 120); },
+    pictures: function () { openGallery(); },
+    undo: function () {
+      if (!api || !currentId) { toast("Open a chat first."); return; }
+      api.undo_turn(currentId, "").then(function (r) {
+        toast((r && r.status) || "Could not undo.");
+        if (r && r.ok) document.querySelectorAll(".undo-row:not(.done) .undo-btn").forEach(function (b) { b.disabled = true; });
+      }).catch(function () { toast("Could not undo."); });
+    },
     copy: function () {
       var all = messagesEl.querySelectorAll(".msg.assistant .bubble:not(.error):not(.note)"), b = all[all.length - 1];
       if (!b) { toast("Nothing to copy yet."); return; }
       copyText(rawOf(b)).then(function () { toast("Copied Atlas's last answer."); });
     },
-    "export": function () {
-      if (!api || !currentId) { toast("Open a chat first."); return; }
-      api.export_chat(currentId).then(function (r) { toast((r && r.status) || "Could not save the chat."); }).catch(function () { toast("Could not save the chat."); });
+    "export": function (arg) { exportChatAs(arg); },
+    rename: function (arg) {
+      if (!api || !currentId || !curSession()) { toast("Send a message first, then you can rename the chat."); return; }
+      if (!arg) { toast("Type the new name after /rename."); return; }
+      renameChat(currentId, arg).then(function (ok) { if (ok) toast("Chat renamed."); });
+    },
+    pin: function () { var s = curSession(); if (!s) { toast("Send a message first, then you can pin the chat."); return; } pinChat(s); },
+    templates: function () { tplCard(); },
+    save: function (arg) {
+      var all = messagesEl.querySelectorAll(".msg.user .bubble"), b = all[all.length - 1];
+      if (!b) { toast("Send a message first; /save keeps your last message."); return; }
+      if (!arg) { toast("Type a name after /save, like: /save blog-post"); return; }
+      tplSave(arg, cleanSent(rawOf(b)));
     },
     preview: function () { $("paneToggle").click(); },
     settings: function () { openSettings(); },
@@ -1086,6 +1403,8 @@
   }
   /* returns true when the text was a command (it is then never sent as a message) */
   function slashRun(text) {
+    var tm = /^\/([A-Za-z0-9_-]+)\s*$/.exec(text), tp = tm && !slashFind(tm[1]) ? tplFind(tm[1]) : null;
+    if (tp) { slashHide(); putInInput(tp.text); toast("Your prompt /" + tp.name + " is in the box. Change it if you like, then press Enter."); return true; }
     var m = /^\/([A-Za-z]+)(?:\s+([\s\S]*))?$/.exec(text);
     if (!m) return false; // "/usr/bin ..." and normal text go through as messages
     if (m[1].toLowerCase() === "updatedemo") { input.value = ""; autoGrow(); slashHide(); updDemoRun(); return true; }
@@ -1105,14 +1424,19 @@
   var slashEl = null, slashItems = [], slashSel = 0;
   function slashHide() { if (slashEl) { slashEl.remove(); slashEl = null; } slashItems = []; slashSel = 0; }
   function slashPick(c) { // fills the command; runs it straight away when it needs no extra words
+    if (c.tpl) { slashHide(); putInInput(c.tpl.text); return; }
     if (c.args) { input.value = "/" + c.n + " "; input.dispatchEvent(new Event("input")); focusInput(); }
     else { input.value = "/" + c.n; slashHide(); send(); }
   }
   function slashShow() {
-    var m = /^\/([A-Za-z]*)$/.exec(input.value);
+    var m = /^\/([A-Za-z0-9_-]*)$/.exec(input.value);
     if (!m) { slashHide(); return; }
     var q = m[1].toLowerCase();
     slashItems = SLASH.filter(function (c) { return !q || c.n.indexOf(q) === 0 || (c.al || []).some(function (a) { return a.indexOf(q) === 0; }); });
+    tplLoad();
+    slashItems = slashItems.concat(tpls.filter(function (t) { return !q || t.name.indexOf(q) === 0; }).map(function (t) {
+      return { n: t.name, d: "Saved prompt · " + t.text.replace(/\s+/g, " ").slice(0, 70), tpl: t };
+    }));
     if (!slashItems.length) { slashHide(); return; }
     if (slashSel >= slashItems.length) slashSel = 0;
     if (!slashEl) {
@@ -1212,7 +1536,7 @@
   function freshStart() {
     cardClose(); paintGreeting();
     try { if (paneOpen()) closeBrowser(); } catch (x) { /* ignore */ }
-    pics = []; docs = []; renderThumbs();
+    pics = []; docs = []; renderThumbs(); quotes = []; renderQuotes();
     editing = false; input.value = ""; autoGrow();
     messagesEl.classList.remove("intro"); void messagesEl.offsetWidth; messagesEl.classList.add("intro");
     clearTimeout(introT); introT = setTimeout(function () { messagesEl.classList.remove("intro"); }, 1000);
@@ -1297,7 +1621,7 @@
   /* While Atlas works, look for a website it creates or changes (only while busy, no overlapping calls). */
   function watchSites(since) {
     var timer = setInterval(function () { checkSite(since); }, 4000);
-    return function () { clearInterval(timer); checkSite(since); };
+    return function () { clearInterval(timer); checkSite(since); setTimeout(function () { refreshShownSite(true); }, 1500); };
   }
 
   /* ---------- Details: a terminal-style log of what Atlas really runs (opens only when you press it) ---------- */
@@ -1366,6 +1690,25 @@
      elapsed (s), items (what already happened, when coming back to the chat) }. Returns a view:
      start() begins polling, stop() asks Python to stop, detach() only stops watching (the work goes on),
      fail(msg) shows a start error, resync() reloads the chat from what Python saved. */
+  function addUndo(sid, u) { // "Undo changes" under an answer that changed files on the PC
+    if (!api || !u || !u.turn || sid !== currentId) return;
+    var n = (+u.changed || 0) + (+u.created || 0);
+    var row = document.createElement("div"); row.className = "undo-row";
+    var b = document.createElement("button"); b.type = "button"; b.className = "undo-btn";
+    b.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></svg>';
+    var label = document.createElement("span");
+    label.textContent = "Undo changes (" + n + " file" + (n === 1 ? "" : "s") + ")";
+    b.appendChild(label);
+    b.addEventListener("click", function () {
+      if (b.disabled) return;
+      b.disabled = true; label.textContent = "Undoing...";
+      api.undo_turn(sid, u.turn).then(function (r) {
+        label.textContent = (r && r.ok) ? "Changes undone" : ((r && r.status) || "Could not undo.");
+        row.classList.add("done"); toast((r && r.status) || "Could not undo.");
+      }).catch(function () { b.disabled = false; label.textContent = "Undo changes"; toast("Could not undo."); });
+    });
+    row.appendChild(b); messagesEl.appendChild(row);
+  }
   function attachRun(sid, run) {
     if (view) view.detach();
     var kind = run.kind === "aura" ? "aura" : "job", finished = false, timer = 0, delay = 80;
@@ -1417,6 +1760,12 @@
       else if (e.error) addBubble("assistant", e.text || "Something went wrong. Please try again.", "error");
       else if (kind === "job") addBubble("assistant", e.text || "No answer.");
       if (keepDt) messagesEl.appendChild(keepDt);
+      if (kind === "aura") bgWatchAdd(sid); // a background job may still run: watch for Atlas's reaction
+      if (e.undo && !e.error && e.t === "done") addUndo(sid, e.undo);
+      if (settings.speak && e.t === "done" && !e.error && !e.note && sid === currentId) {
+        var said = messagesEl.querySelectorAll(".msg.assistant .bubble:not(.error):not(.note)");
+        if (said.length) speakText(rawOf(said[said.length - 1]), null);
+      }
       if (cur && cur.parentNode) followAnswer(cur); else scrollDown(); // only moves while a short answer is being followed
       refreshSessions();
       if (!document.querySelector(".modal-back") && !termVisible()) focusInput();
@@ -1459,6 +1808,7 @@
     v.stop = function () {
       if (finished || stopAsked) return;
       stopAsked = Date.now();
+      qCancelAll(sid); // Stop also drops the messages waiting for this work (they go back into the box)
       st.phase("stop");
       api.chat_stop(sid).catch(noop);
       v.start(); // keep listening: Python answers with "Stopped." (or the reply, if it was just finishing)
@@ -1473,39 +1823,407 @@
     return v;
   }
 
+  /* ---------- queued messages: held until the chat's work AND its background jobs are finished ---------- */
+  var queue = [], qTimer = 0, qBar = null, sendChecking = {}, qHold = {}, bgWatch = {}, bgTurns = {};
+  function chatState(sid) {
+    if (!api || !api.chat_state) return Promise.resolve(null);
+    return api.chat_state(sid).catch(function () { return null; });
+  }
+  function stateBusy(sid, s) { return !!(running[sid] || (s && (s.busy || s.bg > 0 || s.auto))); }
+  function qLabel(sid, s) {
+    return (s && !s.busy && !running[sid] && (s.bg > 0 || s.auto)) ? "Waiting for the background job to finish" : "Waiting for the job to finish";
+  }
+  function modeLabel(id) { for (var i = 0; i < MODES.length; i++) if (MODES[i].id === id) return MODES[i].label; return id; }
+  function qPaint() {
+    if (!qBar) {
+      qBar = document.createElement("div"); qBar.id = "queueBar"; qBar.setAttribute("aria-live", "polite");
+      $("composerWrap").insertBefore(qBar, $("composer"));
+    }
+    qBar.textContent = "";
+    queue.forEach(function (q) {
+      if (q.sid !== currentId) return;
+      var row = document.createElement("div"); row.className = "q-row";
+      row.innerHTML = '<span class="q-dot" aria-hidden="true"></span><span class="q-body"><span class="q-msg"></span>' +
+        '<span class="q-txt"></span></span><button type="button" class="q-now" title="Send it now without waiting">Send now</button>' +
+        '<button type="button" class="q-x" title="Cancel (puts it back in the box)" aria-label="Cancel this queued message">&times;</button>';
+      row.querySelector(".q-msg").textContent = q.shown || "(pictures)";
+      row.querySelector(".q-txt").textContent = q.label + " · then " + modeLabel(q.mode);
+      row.querySelector(".q-x").addEventListener("click", function () { qCancel(q); });
+      row.querySelector(".q-now").addEventListener("click", function () { qNow(q); });
+      qBar.appendChild(row);
+    });
+    qBar.hidden = !qBar.firstChild;
+  }
+  function qAdd(q, s) {
+    q.label = qLabel(q.sid, s);
+    queue.push(q); qPaint(); qSchedule(1200);
+  }
+  function qRemove(q) { var i = queue.indexOf(q); if (i >= 0) queue.splice(i, 1); qPaint(); }
+  function qCancel(q) {
+    qRemove(q);
+    if (q.sid === currentId && !input.value.trim()) {
+      input.value = q.raw; pics = q.pics.concat(pics); docs = q.docs.concat(docs); renderThumbs();
+      quotes = (q.quotes || []).concat(quotes); renderQuotes(); autoGrow(); focusInput();
+    }
+  }
+  function qCancelAll(sid) { queue.slice().forEach(function (q) { if (q.sid === sid) qCancel(q); }); }
+  function qNow(q) { // send it right away: the answer in progress is interrupted (background jobs keep running)
+    if (queue.indexOf(q) < 0) return;
+    q.now = true; qRemove(q); qGo(q);
+  }
+  function qGo(q) {
+    qHold[q.sid] = Date.now() + 3000; // the next queued message of this chat waits until this one has really started
+    if (q.sid === currentId) {
+      var ub = addBubble("user", q.shown);
+      q.images.forEach(function (p) {
+        var im = document.createElement("img"); im.src = picUrl(p); im.alt = "Sent picture";
+        ub.insertBefore(im, ub.firstChild);
+      });
+      startWork(q.sid, q.mode, q.text, q.images, q.now);
+    } else { // the chat is not on screen: start it quietly (the dot in the chat list shows it works)
+      pushThink();
+      var m = q.mode, imgs = q.images.length ? q.images : null;
+      ((m === "claude" || m === "auto") ? api.chat_send(q.sid, q.text, imgs, m, !!q.now) : api.job_start(q.sid, q.text, m, imgs, !!q.now)).then(function (r) {
+        if (r && r.ok) setRunning(q.sid, true); else toast((r && r.error) || "A queued message could not start.");
+      }).catch(noop);
+    }
+    setTimeout(refreshSessions, 700);
+  }
+  function bgWatchAdd(sid) {
+    chatState(sid).then(function (s) {
+      if (s && (s.bg > 0 || s.auto)) { bgWatch[sid] = true; if (!(sid in bgTurns)) bgTurns[sid] = s.turns; qSchedule(1500); }
+    });
+  }
+  function qSchedule(ms) { if (!qTimer) qTimer = setTimeout(qTick, ms); }
+  function qTick() {
+    qTimer = 0;
+    var sids = {};
+    queue.forEach(function (q) { sids[q.sid] = true; });
+    Object.keys(bgWatch).forEach(function (sid) { sids[sid] = true; });
+    var list = Object.keys(sids);
+    if (!list.length) return;
+    Promise.all(list.map(function (sid) { return chatState(sid).then(function (s) { return [sid, s]; }); })).then(function (all) {
+      var repaint = false;
+      all.forEach(function (pair) {
+        var sid = pair[0], s = pair[1];
+        if (!s) return;
+        /* Atlas answered a finished background job by itself: show that answer in the open chat */
+        if (sid in bgTurns && s.turns !== bgTurns[sid] && !s.auto) {
+          bgTurns[sid] = s.turns;
+          if (sid === currentId && !running[sid]) openSession(sid);
+        }
+        if (bgWatch[sid] && !(s.bg > 0) && !s.auto) { delete bgWatch[sid]; delete bgTurns[sid]; }
+        var first = null;
+        for (var i = 0; i < queue.length; i++) if (queue[i].sid === sid) { first = queue[i]; break; }
+        if (!first) return;
+        if (stateBusy(sid, s) || (qHold[sid] && Date.now() < qHold[sid])) {
+          queue.forEach(function (q) { if (q.sid === sid) { var l = qLabel(sid, s); if (l !== q.label) { q.label = l; repaint = true; } } });
+          if (s.bg > 0 && !(sid in bgTurns)) { bgWatch[sid] = true; bgTurns[sid] = s.turns; }
+          return;
+        }
+        qRemove(first); qGo(first);
+      });
+      if (repaint) qPaint();
+    }).then(function () { if (queue.length || Object.keys(bgWatch).length) qSchedule(1500); });
+  }
+
+  /* ---------- work is done: card in the window when another chat is open (Windows notification otherwise) ---------- */
+  var donePop = null, donePopT = 0;
+  window.auraDone = function (sid, title, failed) {
+    if (sid === currentId || !settings.notify) return;
+    if (!donePop) {
+      donePop = document.createElement("div"); donePop.id = "donePop"; donePop.setAttribute("role", "status");
+      document.body.appendChild(donePop);
+    }
+    donePop.innerHTML = '<span class="dp-ic" aria-hidden="true"></span><span class="dp-body"><b class="dp-t"></b><small class="dp-s"></small></span>' +
+      '<button type="button" class="dp-open">Open</button><button type="button" class="dp-x" aria-label="Dismiss">&times;</button>';
+    donePop.classList.toggle("fail", !!failed);
+    donePop.querySelector(".dp-t").textContent = title || "Chat";
+    donePop.querySelector(".dp-s").textContent = failed ? "Atlas couldn't finish this one" : "Atlas finished";
+    function hide() { clearTimeout(donePopT); if (donePop) donePop.classList.remove("show"); }
+    donePop.querySelector(".dp-open").onclick = function () { hide(); window.auraOpenChat(sid); };
+    donePop.querySelector(".dp-x").onclick = hide;
+    donePop.onmouseenter = function () { clearTimeout(donePopT); };
+    donePop.onmouseleave = function () { donePopT = setTimeout(hide, 3000); };
+    void donePop.offsetWidth; donePop.classList.add("show");
+    clearTimeout(donePopT); donePopT = setTimeout(hide, 7000);
+  };
+  window.auraOpenChat = function (sid) {
+    if (!sid) return;
+    if (sid !== currentId) openSession(sid);
+    refreshSessions();
+  };
+
+  /* ---------- quotes (like Claude): chips above the box, sent with the next message ---------- */
+  var quotes = [];
+  function cleanQuote(t) {
+    t = String(t || "").replace(/\s+/g, " ").trim();
+    return t.length > 1500 ? t.slice(0, 1497) + "..." : t;
+  }
+  function quoteAdd(t) {
+    t = cleanQuote(t); if (!t) return;
+    if (quotes.indexOf(t) < 0) quotes.push(t);
+    if (quotes.length > 4) { quotes.shift(); toast("Up to 4 quotes per message: the oldest one was removed."); }
+    renderQuotes(); focusInput();
+  }
+  function renderQuotes() {
+    var box = $("quoteChips");
+    if (!box) {
+      box = document.createElement("div"); box.id = "quoteChips"; box.setAttribute("aria-label", "Quoted with your next message");
+      $("composerWrap").insertBefore(box, $("thumbs"));
+    }
+    box.textContent = "";
+    quotes.forEach(function (t, i) {
+      var c = document.createElement("div"); c.className = "quote-chip"; c.title = t;
+      c.innerHTML = '<span class="qc-bar" aria-hidden="true"></span><span class="qc-t"></span>' +
+        '<button type="button" class="qc-x" aria-label="Remove this quote" title="Remove">&times;</button>';
+      c.querySelector(".qc-t").textContent = t;
+      c.querySelector(".qc-x").addEventListener("click", function () { quotes.splice(i, 1); renderQuotes(); focusInput(); });
+      box.appendChild(c);
+    });
+    box.hidden = !quotes.length;
+  }
+  /* your message starts with "> quote" lines: show them as quote blocks above your words */
+  function userQuotes(b, text) {
+    if (typeof text !== "string" || text.indexOf("> ") !== 0) return;
+    var lines = text.split("\n"), qs = [], i = 0;
+    while (i < lines.length && (lines[i].indexOf("> ") === 0 || (lines[i] === "" && qs.length && i + 1 < lines.length && lines[i + 1].indexOf("> ") === 0))) {
+      if (lines[i]) qs.push(lines[i].slice(2));
+      i++;
+    }
+    while (i < lines.length && lines[i] === "") i++;
+    if (!qs.length) return;
+    var rest = lines.slice(i).join("\n");
+    b.textContent = ""; b._raw = text;
+    qs.forEach(function (q) { var d = document.createElement("div"); d.className = "u-quote"; d.textContent = q; b.appendChild(d); });
+    if (rest) { var s = document.createElement("div"); s.className = "u-rest"; s.textContent = rest; b.appendChild(s); }
+  }
+
+  /* ---------- side chat (like Claude): ask about the chat without touching it ---------- */
+  var SP_ICO = {
+    side: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><path d="M14.5 4.5v15"/></svg>',
+    quote: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9.5 7H6.5A1.5 1.5 0 0 0 5 8.5v3A1.5 1.5 0 0 0 6.5 13H9v1.5A2.5 2.5 0 0 1 6.5 17"/><path d="M18.5 7h-3A1.5 1.5 0 0 0 14 8.5v3a1.5 1.5 0 0 0 1.5 1.5H18v1.5a2.5 2.5 0 0 1-2.5 2.5"/></svg>',
+    ask: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 18.5V6.5A2 2 0 0 1 7 4.5h10a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H9z"/><path d="M10 9.2a2 2 0 1 1 2.6 1.9c-.4.2-.6.5-.6.9"/><path d="M12 13.4v.1"/></svg>',
+    copy: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="8.5" y="8.5" width="11" height="11" rx="2"/><path d="M15.5 8.5V6a1.5 1.5 0 0 0-1.5-1.5H6A1.5 1.5 0 0 0 4.5 6v8A1.5 1.5 0 0 0 6 15.5h2.5"/></svg>',
+    main: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19 12H6M11 7l-5 5 5 5"/></svg>',
+    fresh: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>',
+    send: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M6 11l6-6 6 6"/></svg>'
+  };
+  var sideState = {}, sp = null, spSid = null, spBack = null, spHideT = 0;
+  /* gen changes on "New side chat": an answer that arrives later for the old thread is dropped */
+  function sideGet(sid) { return sideState[sid] || (sideState[sid] = { quote: "", turns: [], busy: false, draft: "", gen: 0 }); }
+  function spIn() { return sp.querySelector(".sp-in"); }
+  function sideFit() { var t = spIn(); t.style.height = "auto"; t.style.height = Math.min(160, t.scrollHeight) + "px"; }
+  function sideCopy(text, btn) {
+    var done = function () { btn.classList.add("done"); setTimeout(function () { btn.classList.remove("done"); }, 1400); };
+    try {
+      if (typeof copyText === "function") { var p = copyText(text); if (p && p.then) p.then(done, done); else done(); return; }
+    } catch (e) { /* fall through */ }
+    if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).then(done, function () { toast("Could not copy."); });
+  }
+  function sideBuild() {
+    sp = document.createElement("aside"); sp.id = "sidePanel"; sp.hidden = true;
+    sp.setAttribute("aria-label", "Side chat");
+    sp.innerHTML =
+      '<div class="sp-head"><span class="sp-ic" aria-hidden="true">' + SP_ICO.side + '</span>' +
+      '<div class="sp-title"><b>Side chat</b><small>Atlas keeps working. Nothing here goes into the chat.</small></div>' +
+      '<button type="button" class="sp-btn sp-new" title="New side chat" aria-label="New side chat">' + SP_ICO.fresh + '</button>' +
+      '<button type="button" class="sp-btn sp-close" title="Close (Esc)" aria-label="Close side chat">&times;</button></div>' +
+      '<div class="sp-body" role="log" aria-live="polite"></div>' +
+      '<div class="sp-foot"><div class="sp-qslot"></div>' +
+      '<div class="sp-box"><textarea class="sp-in" rows="1" placeholder="Ask a side question..." aria-label="Side question"></textarea>' +
+      '<div class="sp-row"><button type="button" class="sp-main" title="Send it to the main chat instead (Ctrl+Enter)">' + SP_ICO.main + '<span>Send to main chat</span></button>' +
+      '<button type="button" class="sp-send" title="Ask on the side (Enter)" aria-label="Ask on the side">' + SP_ICO.send + '</button></div></div></div>';
+    document.body.appendChild(sp);
+    sp.querySelector(".sp-body").addEventListener("scroll", selHide, { passive: true });
+    sp.querySelector(".sp-close").addEventListener("click", sideClose);
+    sp.querySelector(".sp-new").addEventListener("click", function () { // works even while an answer is coming (it is dropped)
+      var st = sideGet(spSid);
+      st.gen++; st.busy = false; st.turns = []; st.quote = ""; st.draft = ""; spIn().value = ""; sideFit(); sideRender(true); spIn().focus();
+    });
+    sp.querySelector(".sp-send").addEventListener("click", sideAsk);
+    sp.querySelector(".sp-main").addEventListener("click", sideToMain);
+    var t = spIn();
+    t.addEventListener("input", function () { sideFit(); sideGet(spSid).draft = t.value; });
+    t.addEventListener("keydown", function (e) {
+      if (e.key !== "Enter" || e.isComposing) return;
+      if (e.ctrlKey || e.metaKey) { e.preventDefault(); sideToMain(); }
+      else if (!e.shiftKey) { e.preventDefault(); sideAsk(); }
+    });
+    sp.addEventListener("keydown", function (e) { if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); sideClose(); } });
+  }
+  function sideRender(stick) { // stick: jump to the newest turn; otherwise only if you were already at the bottom
+    if (!sp || spSid == null) return;
+    var st = sideGet(spSid), body = sp.querySelector(".sp-body");
+    var oldTop = body.scrollTop, atEnd = body.scrollHeight - oldTop - body.clientHeight < 48;
+    body.textContent = "";
+    if (!st.turns.length) {
+      var em = document.createElement("div"); em.className = "sp-empty";
+      em.innerHTML = '<span class="sp-eic" aria-hidden="true">' + SP_ICO.ask + '</span><b>Ask without interrupting</b>' +
+        '<small>Questions here are answered on the side. The main chat and any running work stay untouched. ' +
+        'Tip: select text in a message and press “Ask on the side”.</small>';
+      body.appendChild(em);
+    }
+    st.turns.forEach(function (turn) {
+      var tw = document.createElement("div"); tw.className = "sp-turn";
+      if (turn.quote) { var qt = document.createElement("div"); qt.className = "sp-qt"; qt.textContent = turn.quote; tw.appendChild(qt); }
+      var q = document.createElement("div"); q.className = "sp-q"; q.textContent = turn.q; tw.appendChild(q);
+      var a = document.createElement("div"); a.className = "sp-ans";
+      if (turn.a == null) { a.classList.add("wait"); a.innerHTML = '<span class="sp-dots" role="img" aria-label="Thinking"><i></i><i></i><i></i></span>'; }
+      else if (turn.err) {
+        a.classList.add("err"); a.textContent = turn.err;
+        var rt = document.createElement("button"); rt.type = "button"; rt.className = "sp-act sp-retry"; rt.textContent = "Try again";
+        rt.addEventListener("click", function () { // re-ask the same question; your draft and quote stay as they are
+          if (st.busy) { toast("One moment, the side answer is still coming."); return; }
+          var at = st.turns.indexOf(turn); if (at >= 0) st.turns.splice(at, 1);
+          sideRun(spSid, turn.q, turn.quote);
+        });
+        tw.appendChild(a); tw.appendChild(rt); body.appendChild(tw); return;
+      } else renderRich(a, turn.a);
+      tw.appendChild(a);
+      if (turn.a != null && !turn.err) {
+        var acts = document.createElement("div"); acts.className = "sp-acts";
+        var cp = document.createElement("button"); cp.type = "button"; cp.className = "sp-act"; cp.innerHTML = SP_ICO.copy + "<span>Copy</span>";
+        cp.addEventListener("click", function () { sideCopy(turn.a, cp); });
+        var tm = document.createElement("button"); tm.type = "button"; tm.className = "sp-act"; tm.innerHTML = SP_ICO.main + "<span>Add to main chat</span>";
+        tm.title = "Quote this answer in your next message to the main chat";
+        tm.addEventListener("click", function () { quoteAdd(turn.a); toast("Added to your message as a quote."); });
+        acts.appendChild(cp); acts.appendChild(tm); tw.appendChild(acts);
+      }
+      body.appendChild(tw);
+    });
+    var slot = sp.querySelector(".sp-qslot"); slot.textContent = "";
+    if (st.quote) {
+      var c = document.createElement("div"); c.className = "quote-chip sp-chip"; c.title = st.quote;
+      c.innerHTML = '<span class="qc-bar" aria-hidden="true"></span><span class="qc-t"></span><button type="button" class="qc-x" aria-label="Remove this quote" title="Remove">&times;</button>';
+      c.querySelector(".qc-t").textContent = st.quote;
+      c.querySelector(".qc-x").addEventListener("click", function () { st.quote = ""; sideRender(); spIn().focus(); });
+      slot.appendChild(c);
+    }
+    sp.querySelector(".sp-send").disabled = st.busy;
+    body.setAttribute("aria-busy", st.busy ? "true" : "false"); // screen readers read the answer once it is complete
+    spIn().placeholder = st.quote ? "Ask about the quote..." : (st.turns.length ? "Ask a follow-up..." : "Ask a side question...");
+    body.scrollTop = (stick || atEnd) ? body.scrollHeight : oldTop;
+  }
+  function sideOpen(opts) {
+    opts = opts || {};
+    if (!currentId) { toast("One moment, the chat is still loading."); return; }
+    if (!sp) sideBuild();
+    var ae = document.activeElement; // focus goes back here on close
+    if (!sp.classList.contains("open") && ae && ae !== document.body && !sp.contains(ae)) spBack = ae;
+    if (spSid !== currentId) { if (spSid != null) sideGet(spSid).draft = spIn().value; spSid = currentId; spIn().value = sideGet(spSid).draft || ""; }
+    var st = sideGet(spSid);
+    if (opts.quote) st.quote = cleanQuote(opts.quote);
+    clearTimeout(spHideT); // a close that is still animating must not hide the panel again
+    sp.hidden = false; document.body.classList.add("side-open");
+    requestAnimationFrame(function () { if (sp && !sp.hidden) sp.classList.add("open"); });
+    sideRender(true); sideFit();
+    if (opts.ask) sideRun(spSid, String(opts.ask).trim(), st.quote); // /btw: your draft in the box stays
+    spIn().focus();
+  }
+  function sideClose() {
+    if (!sp || sp.hidden) return;
+    sideGet(spSid).draft = spIn().value;
+    var back = spBack; spBack = null;
+    sp.classList.remove("open"); document.body.classList.remove("side-open");
+    clearTimeout(spHideT);
+    spHideT = setTimeout(function () { if (sp && !sp.classList.contains("open")) sp.hidden = true; }, 240);
+    if (back && back !== input && document.contains(back) && back.offsetParent !== null && !back.disabled) back.focus(); else focusInput();
+  }
+  function sideSwitch(id) { // another chat opened: the panel shows that chat's side chat
+    if (!sp || sp.hidden || spSid === id) return;
+    sideGet(spSid).draft = spIn().value; spSid = id; spIn().value = sideGet(id).draft || ""; sideFit(); sideRender(true);
+  }
+  function sideAsk() {
+    if (!sp || spSid == null) return;
+    var st = sideGet(spSid), inp = spIn(), q = inp.value.trim();
+    if (!q) { inp.focus(); return; }
+    if (st.busy) { toast("One moment, the side answer is still coming."); return; }
+    if (!api || !api.side_ask) { toast("One moment, still loading."); return; }
+    st.draft = ""; inp.value = ""; sideFit();
+    sideRun(spSid, q, st.quote);
+  }
+  /* ask on the side for chat `sid`; the answer always lands in that chat's thread, even if you switch chats meanwhile */
+  function sideRun(sid, q, quote) {
+    var st = sideGet(sid);
+    if (!q) return;
+    if (st.busy) { toast("One moment, the side answer is still coming."); return; }
+    if (!api || !api.side_ask) { toast("One moment, still loading."); return; }
+    var hist = st.turns.filter(function (t) { return t.a && !t.err; }).map(function (t) {
+      return { q: (t.quote ? "About “" + t.quote + "”: " : "") + t.q, a: t.a };
+    });
+    var turn = { q: q, quote: quote || "", a: null }, gen = st.gen;
+    st.turns.push(turn); if (st.quote === turn.quote) st.quote = ""; st.busy = true;
+    if (sp && spSid === sid) sideRender(true);
+    api.side_ask(sid, q, turn.quote, hist).then(function (r) {
+      if (r && r.ok) turn.a = r.text || "No answer.";
+      else { turn.a = ""; turn.err = (r && r.error) || "Could not answer right now."; }
+    }).catch(function () { turn.a = ""; turn.err = "Could not answer right now."; }).then(function () {
+      if (st.gen !== gen) return; // you started a new side chat meanwhile
+      st.busy = false;
+      if (sp && !sp.hidden && spSid === sid) sideRender();
+      else if (sid === currentId) toast(turn.err ? "The side question failed. Press Ctrl+J to try again." : "Side answer ready. Press Ctrl+J to see it.");
+    });
+  }
+  function sideToMain() {
+    if (!sp || spSid == null) return;
+    var st = sideGet(spSid), inp = spIn(), q = inp.value.trim();
+    if (!q && !st.quote) { inp.focus(); return; }
+    if (spSid !== currentId) { toast("Open that chat first."); return; }
+    if (st.quote) quoteAdd(st.quote);
+    st.quote = ""; st.draft = ""; inp.value = ""; sideFit(); sideRender();
+    if (!q) { focusInput(); return; }
+    /* send() queues it if the main chat is busy; whatever you were typing in the main box is kept */
+    var keep = input.value, keepEdit = editing;
+    editing = false; input.value = q; autoGrow(); send();
+    if (keep.trim() && !input.value) { input.value = keep; editing = keepEdit; autoGrow(); }
+  }
+  document.addEventListener("keydown", function (e) { // Ctrl+J opens / closes the side chat
+    if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && (e.key === "j" || e.key === "J")) {
+      e.preventDefault(); if (sp && !sp.hidden) sideClose(); else sideOpen();
+    }
+  });
+
   function send() {
     var text = input.value.trim();
     if (text.charAt(0) === "/" && slashRun(text)) return; // a slash command, not a message
     /* nothing typed on an empty chat: Send / Enter sends the idea shown in the box */
     if (!text && !pics.length && !docs.length && emptyIdea && !messagesEl.querySelector(".msg")) text = emptyIdea.replace(/\.{3}$/, "");
-    if ((!text && !pics.length && !docs.length) || busy) return;
+    if (!text && !pics.length && !docs.length) return;
     if (!api || !currentId) { toast("One moment, the chat is still loading."); return; }
+    var raw = input.value, rawPics = pics.slice(), rawDocs = docs.slice();
     var images = pics.slice(), files = docs.slice(), shown = text;
     if (editing) { editing = false; if (text) { text = "(edited) " + text; shown = text; } }
     if (images.length && mode === "polish") { toast("Pictures work in Atlas, Quick and Local modes."); return; }
     pics = []; docs = []; renderThumbs();
+    var rawQuotes = quotes.slice(); quotes = []; renderQuotes();
     input.value = "";
     autoGrow();
     if (files.length) {
       shown = (shown + "\nAttached: " + files.map(function (f) { return f.name; }).join(", ")).trim();
       text = (text + "\n\n[Attached files. Read them from these paths:\n" + files.map(function (f) { return f.path; }).join("\n") + "]").trim();
     }
-    var ub = addBubble("user", shown);
-    images.forEach(function (p) {
-      var im = document.createElement("img"); im.src = picUrl(p); im.alt = "Sent picture";
-      ub.insertBefore(im, ub.firstChild);
+    if (rawQuotes.length) { // quoted parts go first, as "> ..." lines (shown as quote blocks)
+      var qtxt = rawQuotes.map(function (t) { return "> " + t; }).join("\n");
+      text = (qtxt + "\n\n" + text).trim(); shown = (qtxt + "\n\n" + shown).trim();
+    }
+    var q = { sid: currentId, mode: mode, text: text, shown: shown, images: images, raw: raw, pics: rawPics, docs: rawDocs, quotes: rawQuotes };
+    var sid = currentId, waiting = busy || sendChecking[sid] || queue.some(function (x) { return x.sid === sid; });
+    if (waiting) { qAdd(q, null); return; } // the chat is working: hold the message until it is finished
+    sendChecking[sid] = true;
+    chatState(sid).then(function (s) { // a background job of this chat may still run
+      delete sendChecking[sid];
+      if (stateBusy(sid, s)) qAdd(q, s); else qGo(q);
     });
-    startWork(currentId, mode, text, images);
-    setTimeout(refreshSessions, 700); // the chat is listed once its first message is saved
   }
   /* Atlas mode streams from the chat's own background process; the other modes run as a background job.
      Either way the answer is saved into THIS chat, even if you switch to another one meanwhile. */
-  function startWork(sid, m, text, images) {
+  function startWork(sid, m, text, images, now) {
     pushThink();
     var v = attachRun(sid, { kind: (m === "claude" || m === "auto") ? "aura" : "job", elapsed: 0, items: [],
                              phase: m === "polish" ? "polish" : (images.length ? "look" : "think") });
     var imgs = images.length ? images : null;
-    ((m === "claude" || m === "auto") ? api.chat_send(sid, text, imgs, m) : api.job_start(sid, text, m, imgs)).then(function (r) {
+    ((m === "claude" || m === "auto") ? api.chat_send(sid, text, imgs, m, !!now) : api.job_start(sid, text, m, imgs, !!now)).then(function (r) {
       if (!r || !r.ok) { v.fail((r && r.error) || "Atlas could not start. Please try again."); return; }
       if (v.stopped()) api.chat_stop(sid).catch(noop); // Stop was pressed while it was starting
       v.start();
@@ -1529,7 +2247,10 @@
     b.disabled = locked;
     b.title = mode === "auto" ? "Quick never thinks" : mode === "polish" ? "Polish always thinks" : "Click to change how much Atlas thinks";
   }
-  function pushThink() { try { if (api && api.set_think) api.set_think(thinkLevel); } catch (e) {} }
+  function pushThink() {
+    try { if (api && api.set_think) api.set_think(thinkLevel); } catch (e) {}
+    try { if (api && api.set_notify) api.set_notify(!!settings.notify); } catch (e) {}
+  }
   (function initThink() {
     var b = $("thinkBtn"); if (!b) return;
     b.addEventListener("click", function () {
@@ -1556,6 +2277,7 @@
     $("pillHint").textContent = MODES[0].tip;
   }
   function setMode(m) {
+    if (window.atlasCloud && m && m.id !== "claude") { toast("This copy of Atlas has only the Atlas mode."); return; }
     mode = m.id; paintThink();
     Array.prototype.forEach.call($("pills").children, function (c) {
       var on = c.dataset.id === mode;
@@ -1818,12 +2540,24 @@
     if (!api) { toast("One moment, still loading."); return; }
     api.normalize_url(t).then(function (u) { if (u) navigate(u); else toast("That address doesn't look right."); }).catch(noop);
   }
+  function siteVer(r) { return r ? (r.stamp || r.mtime) : 0; }
+  var settleTimer = null;
   function showSite(r, force) {
-    if (!force && lastSite && lastSite.path === r.path && lastSite.mtime === r.mtime && paneOpen()) return;
+    if (!force && lastSite && lastSite.path === r.path && siteVer(lastSite) === siteVer(r) && paneOpen()) return;
+    if (!force && r.settled === false && api) { // files are still being written: wait until they stop, then show
+      clearTimeout(settleTimer);
+      settleTimer = setTimeout(function () {
+        api.site_stamp(r.path).then(function (s) { if (s) { r.stamp = s.stamp; r.settled = s.settled; } showSite(r); }).catch(noop);
+      }, 900);
+      return;
+    }
     var same = lastSite && lastSite.path === r.path;
+    if (!same) sitePage = "";
     lastSite = r;
     if (currentId && api && r.path) api.remember_site(currentId, r.path).catch(noop);
-    navigate(r.url + "?t=" + Date.now(), !same);
+    var target = same && sitePage && sitePage.toLowerCase() !== String(r.name || "").toLowerCase() ? r.url.replace(/[^\/]*$/, "") + encPath(sitePage) : r.url;
+    navigate(target + "?t=" + Date.now(), !same);
+    loadPages();
   }
   var siteCheckBusy = false, siteCheckAgain = null; // one check at a time; a request meanwhile runs right after
   function checkSite(since) {
@@ -1842,7 +2576,8 @@
       if (r && r.found) showSite(r, true); else toast("No website found yet. Ask Atlas to build one.");
     }).catch(function () { toast("Could not look for a website."); });
   }
-  function showingSite() { return lastSite && curUrl.indexOf(lastSite.url) === 0; }
+  function siteBase() { return lastSite ? String(lastSite.url).replace(/[^\/]*$/, "") : ""; }
+  function showingSite() { return lastSite && curUrl.indexOf(siteBase()) === 0; }
   function openBrowser() {
     if (showingSite()) { showSite(lastSite, true); return; }
     if (curUrl) { navigate(curUrl, false); return; }
@@ -1868,9 +2603,24 @@
     var bar = document.createElement("div"); bar.className = "pv-site"; bar.setAttribute("role", "toolbar"); bar.setAttribute("aria-label", "Preview tools");
     var html = '<span class="ps-kick">PREVIEW</span><span class="ps-name" id="psName"></span><span class="ps-fill"></span><div class="ps-dev" role="group" aria-label="Screen size">';
     DEVS.forEach(function (d) { html += '<button type="button" data-dev="' + d[0] + '" title="' + d[1] + ' size" aria-label="' + d[1] + ' size" aria-pressed="false">' + d[2] + '</button>'; });
-    html += '</div><button type="button" class="ps-auto" id="psAuto" title="Reload by itself when the site changes"><i aria-hidden="true"></i><span>Auto</span></button>';
+    html += '</div><button type="button" class="ps-auto ps-tool" id="psPick" title="Click a part of the site, then say what to change" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20l4.5-1 10-10a2.1 2.1 0 0 0-3-3l-10 10z"/><path d="M13.5 7.5l3 3"/></svg><span>Edit</span></button>' +
+      '<button type="button" class="ps-auto ps-tool" id="psPub" title="Put this site online (you confirm by pressing Enter)"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17M12 3.5c2.5 2.6 2.5 14.4 0 17M12 3.5c-2.5 2.6-2.5 14.4 0 17"/></svg><span>Publish</span></button>' +
+      '<button type="button" class="ps-auto" id="psAuto" title="Reload by itself when the site changes"><i aria-hidden="true"></i><span>Auto</span></button>';
     bar.innerHTML = html;
     pane.insertBefore(bar, pane.querySelector(".pv-body"));
+    var tabs = document.createElement("div"); tabs.className = "pv-pages"; tabs.id = "pvPages";
+    tabs.setAttribute("role", "tablist"); tabs.setAttribute("aria-label", "Pages of this site"); tabs.hidden = true;
+    pane.insertBefore(tabs, pane.querySelector(".pv-body"));
+    var dz = document.createElement("div"); dz.className = "pv-drop"; dz.id = "pvDrop";
+    dz.innerHTML = '<div class="pvd-in"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15V4M7.5 8.5L12 4l4.5 4.5M5 14v4.5A1.5 1.5 0 0 0 6.5 20h11a1.5 1.5 0 0 0 1.5-1.5V14"/></svg>' +
+      '<strong>Drop to add it to this website</strong><span>Pictures go into images/, other files into files/. Then tell Atlas where it goes.</span></div>';
+    pane.querySelector(".pv-body").appendChild(dz);
+    dz.addEventListener("dragover", function (e) { e.preventDefault(); try { e.dataTransfer.dropEffect = "copy"; } catch (x) { /* ignore */ } dz.classList.add("hot"); });
+    dz.addEventListener("dragleave", function () { dz.classList.remove("hot"); });
+    dz.addEventListener("drop", function (e) {
+      e.preventDefault(); e.stopPropagation(); dz.classList.remove("hot"); endDrag();
+      siteDrop(e.dataTransfer && e.dataTransfer.files);
+    });
     Array.prototype.forEach.call(bar.querySelectorAll(".ps-dev button"), function (b) { b.addEventListener("click", function () { setDevice(b.dataset.dev); }); });
     var auto = bar.querySelector("#psAuto");
     function paintAuto() { auto.setAttribute("aria-pressed", autoReload ? "true" : "false"); }
@@ -1880,8 +2630,109 @@
       toast(autoReload ? "Preview reloads by itself when the site changes." : "Auto reload is off.");
     });
     paintAuto(); setDevice("desktop");
+    var pick = bar.querySelector("#psPick"), picking = false;
+    function setPick(onNow) {
+      picking = onNow; pick.setAttribute("aria-pressed", onNow ? "true" : "false");
+      try { frame.contentWindow.postMessage({ aura: "pick", on: onNow }, "*"); } catch (x) { /* ignore */ }
+    }
+    pick.addEventListener("click", function () {
+      if (!showingSite()) { toast("Open one of your sites in the preview first."); return; }
+      setPick(!picking);
+      if (picking) toast("Click the part of the site you want to change (Esc to cancel).");
+    });
+    window.addEventListener("message", function (e) {
+      var d = e.data || {};
+      if (!frame || e.source !== frame.contentWindow) return;
+      if (d.aura === "pickoff") { setPick(false); return; }
+      if (d.aura === "page") {
+        var pg = String(d.path || "/").replace(/^\/+/, "");
+        try { pg = decodeURIComponent(pg); } catch (x) { /* keep it */ }
+        if (!pg || /\/$/.test(pg)) pg += "index.html";
+        sitePage = pg; paintPages(); return;
+      }
+      if (d.aura === "drag") { dropOn(true); setTimeout(function () { if (dragDepth <= 0) endDrag(); }, 2500); return; }
+      if (d.aura !== "picked") return;
+      setPick(false);
+      var where = lastSite && lastSite.path ? String(lastSite.path).replace(/[\\/][^\\/]*$/, "") : "the site";
+      var what = d.tag + (d.text ? ' "' + d.text + '"' : "");
+      input.value = "In my website (" + where + ", page " + d.page + "), change the " + what + " (CSS: " + d.sel + "): ";
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      input.focus(); input.setSelectionRange(input.value.length, input.value.length);
+      toast("Now say what to change, then press Enter.");
+    });
+    bar.querySelector("#psPub").addEventListener("click", function () {
+      if (!showingSite() || !lastSite || !lastSite.path) { toast("Open one of your sites in the preview first."); return; }
+      var dir = String(lastSite.path).replace(/[\\/][^\\/]*$/, "");
+      input.value = "Publish my website folder " + dir + " online for free with GitHub Pages (use the gh command line tool, make a new public repository named after the site), then give me the link.";
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      input.focus();
+      toast("Press Enter to put the site online (it becomes public).");
+    });
+  }
+  /* ---------- preview: page tabs + drop a file onto the site ---------- */
+  var sitePage = "", sitePages = [], pagesSeq = 0;
+  function encPath(p) { return String(p).split("/").map(encodeURIComponent).join("/"); }
+  function loadPages() {
+    if (!api || !api.site_pages || !lastSite) return;
+    var cur = lastSite, seq = ++pagesSeq;
+    api.site_pages(cur.path).then(function (l) {
+      if (seq !== pagesSeq || lastSite !== cur) return;
+      sitePages = l || []; paintPages();
+    }).catch(noop);
+  }
+  function paintPages() {
+    var el = $("pvPages"); if (!el) return;
+    var on = !!showingSite() && sitePages.length > 1;
+    el.hidden = !on;
+    if (!on) return;
+    var active = (sitePage || (lastSite && lastSite.name) || "").toLowerCase();
+    el.textContent = "";
+    sitePages.forEach(function (p) {
+      var b = document.createElement("button"); b.type = "button"; b.className = "pv-page"; b.setAttribute("role", "tab");
+      b.textContent = p.replace(/\.html?$/i, "").replace(/(^|\/)index$/i, "$1").replace(/\/$/, "") || "Home";
+      b.title = p;
+      var isOn = p.toLowerCase() === active;
+      b.classList.toggle("on", isOn); b.setAttribute("aria-selected", isOn ? "true" : "false");
+      b.addEventListener("click", function () {
+        if (!lastSite) return;
+        sitePage = p; paintPages();
+        navigate(siteBase() + encPath(p) + "?t=" + Date.now());
+      });
+      el.appendChild(b);
+    });
+  }
+  function dropOn(on) { pane.classList.toggle("drop-on", !!on && paneOpen() && !!showingSite() && !ovOn); }
+  function siteDrop(files) {
+    var site = lastSite;
+    if (!api || !api.add_to_site || !site || !showingSite()) { addFiles(files); return; }
+    var all = Array.prototype.slice.call(files || [], 0, 10), done = [];
+    var items = all.filter(function (f) { return f.size <= 25 * 1024 * 1024; });
+    if (items.length < all.length) toast("Skipped files over 25 MB.");
+    if (!items.length) return;
+    toast(items.length === 1 ? "Adding the file to your site..." : "Adding " + items.length + " files to your site...");
+    function finish() {
+      if (!done.length) return;
+      var one = done.length === 1;
+      putInInput("I added " + done.map(function (r) { return r.rel; }).join(", ") + " to my website folder (" + done[0].folder + "). Put " +
+        (one ? "it" : "them") + " into the site where " + (one ? "it fits" : "they fit") + " best");
+      toast("Added to the site. Say where it should go, or just press Enter.");
+    }
+    function next(i) {
+      if (i >= items.length) { finish(); return; }
+      var f = items[i], rd = new FileReader();
+      rd.onload = function () {
+        var s = String(rd.result);
+        api.add_to_site(site.path, f.name, s.slice(s.indexOf(",") + 1)).then(function (r) {
+          if (r && r.ok) done.push(r); else toast((r && r.status) || "Could not add " + f.name + ".");
+        }).catch(noop).then(function () { next(i + 1); });
+      };
+      rd.onerror = function () { toast("Could not read " + f.name + "."); next(i + 1); };
+      rd.readAsDataURL(f);
+    }
+    next(0);
   }
   function syncSiteBar() {
+    paintPages();
     var on = !!showingSite();
     pane.classList.toggle("is-site", on);
     var n = $("psName");
@@ -1891,12 +2742,17 @@
     }
   }
   buildSiteBar();
-  setInterval(function () { /* only reloads THIS site, and only when its file really changed */
-    if (!autoReload || !api || !paneOpen() || !showingSite() || document.hidden || siteCheckBusy) return;
-    api.site_check(lastSite.mtime + 0.001).then(function (r) {
-      if (r && r.found && lastSite && r.path === lastSite.path && r.mtime !== lastSite.mtime) showSite(r);
+  function refreshShownSite(always) { /* reloads THIS site when any of its files (html/css/js/pictures) changed */
+    if ((!autoReload && !always) || !api || !paneOpen() || !showingSite() || document.hidden) return;
+    var cur = lastSite;
+    api.site_stamp(cur.path).then(function (s) {
+      if (!s || !s.stamp || lastSite !== cur || s.stamp === siteVer(cur)) return;
+      var r = {}; for (var k in cur) r[k] = cur[k];
+      r.stamp = s.stamp; r.settled = s.settled;
+      showSite(r);
     }).catch(noop);
-  }, 3000);
+  }
+  setInterval(function () { if (!siteCheckBusy) refreshShownSite(false); }, 2000);
 
   $("pvBack").addEventListener("click", function () { if (hpos > 0) { hpos--; navigate(hist[hpos], false); } });
   $("pvFwd").addEventListener("click", function () { if (hpos < hist.length - 1) { hpos++; navigate(hist[hpos], false); } });
@@ -1939,9 +2795,15 @@
   function showMax(r) {
     var on = !!(r && r.max), b = $("wcMax");
     b.classList.toggle("is-max", on);
+    document.body.classList.toggle("win-max", on); // maximized: roomier layout (aura.css "maximized window")
     b.title = on ? "Restore" : "Maximize"; b.setAttribute("aria-label", b.title);
   }
   function syncMax() { if (api && api.win_is_max) api.win_is_max().then(showMax).catch(noop); }
+  (function () { // also notice Win+Up, snapping, double-click on the title bar, and the first start
+    var t = 0;
+    window.addEventListener("resize", function () { clearTimeout(t); t = setTimeout(syncMax, 120); });
+    setTimeout(syncMax, 400);
+  })();
   function dragWin(e) {
     if (e.button !== 0 || !api) return;
     e.preventDefault();
@@ -2298,45 +3160,177 @@
     window.addEventListener("focus", function () { if (Date.now() - last > 2000) load(); });
   })();
 
-  /* ---- app menu (top-left): the same things a File / Help menu would hold ---- */
+  /* ---- app menu (top-left), like Claude's desktop app: File / Edit / View / Help, each opens a sub-menu ---- */
   (function () {
     var btn = $("appMenuBtn"); if (!btn) return;
-    var menu = document.createElement("div"); menu.id = "appMenu"; menu.setAttribute("role", "menu"); menu.hidden = true;
-    var items = [
-      ["New chat", "", function () { $("newChat").click(); }],
-      ["Search chats", "Ctrl+K", function () { $("searchChat").click(); }],
-      ["-"],
-      ["Save this chat as a file", "", function () {
-        if (!api || !currentId) { toast("Open a chat first."); return; }
-        api.export_chat(currentId).then(function (r) { toast((r && r.status) || "Could not save the chat."); }).catch(function () { toast("Could not save the chat."); });
-      }],
-      ["Open chats folder", "", function () { if (api) api.open_chats_folder().then(function (r) { if (r && r.status !== "Opened.") toast(r.status); }).catch(noop); }],
-      ["-"],
-      ["Settings", "", function () { $("settingsBtn").click(); }],
-      ["Help and commands", "/help", function () { helpCard(); }],
-      ["-"],
-      ["Exit Atlas", "", function () { if (api) api.win_close().catch(noop); }]
+    var lastFocus = null, zoom = 1, ZOOMS = [0.67, 0.75, 0.8, 0.9, 1, 1.1, 1.25, 1.5, 1.75];
+    try { var z0 = parseFloat(localStorage.getItem("auraZoom")); if (ZOOMS.indexOf(z0) >= 0) zoom = z0; } catch (e) { /* ignore */ }
+    function applyZoom() { document.documentElement.style.zoom = zoom === 1 ? "" : String(zoom); }
+    function setZoom(z, say) {
+      zoom = z; applyZoom();
+      try { localStorage.setItem("auraZoom", String(z)); } catch (e) { /* ignore */ }
+      if (say) toast("Zoom " + Math.round(z * 100) + "%");
+    }
+    function zoomBy(d) { var i = ZOOMS.indexOf(zoom); if (i < 0) i = 4; setZoom(ZOOMS[Math.max(0, Math.min(ZOOMS.length - 1, i + d))], true); }
+    applyZoom();
+    function saveChat() {
+      if (!api || !currentId) { toast("Open a chat first."); return; }
+      api.export_chat(currentId).then(function (r) { toast((r && r.status) || "Could not save the chat."); }).catch(function () { toast("Could not save the chat."); });
+    }
+    function addFiles() { var fi = $("fileIn"); fi.removeAttribute("accept"); fi.click(); }
+    function edit(cmd) {
+      var el = lastFocus && lastFocus.isConnected ? lastFocus : input;
+      try { el.focus(); } catch (e) { /* ignore */ }
+      var ok = false;
+      try { ok = document.execCommand(cmd); } catch (e) { ok = false; }
+      if (!ok && cmd !== "copy") toast("Use " + { undo: "Ctrl+Z", redo: "Ctrl+Y", cut: "Ctrl+X", selectAll: "Ctrl+A" }[cmd] + " for this here.");
+    }
+    function paste() {
+      var el = lastFocus && lastFocus.isConnected && /^(TEXTAREA|INPUT)$/.test(lastFocus.tagName) ? lastFocus : input;
+      el.focus();
+      if (navigator.clipboard && navigator.clipboard.readText) {
+        navigator.clipboard.readText().then(function (t) {
+          if (!t) return;
+          if (!document.execCommand("insertText", false, t)) {
+            var a = el.selectionStart, b = el.selectionEnd; el.value = el.value.slice(0, a) + t + el.value.slice(b);
+            el.selectionStart = el.selectionEnd = a + t.length; el.dispatchEvent(new Event("input"));
+          }
+        }).catch(function () { toast("Press Ctrl+V to paste."); });
+      } else toast("Press Ctrl+V to paste.");
+    }
+    function about() {
+      var v = ($("version") && $("version").textContent) || "";
+      toast("Atlas " + v.replace(/^\s*v?/i, "v").trim() + " · built by Amar & Arry");
+    }
+    var MENUS = [
+      ["File", [
+        ["New chat", "Ctrl+N", function () { $("newChat").click(); }],
+        ["Add files...", "Ctrl+O", addFiles],
+        ["-"],
+        ["Save chat...", "Ctrl+S", saveChat],
+        ["Save as PDF...", "", function () { exportChatAs("pdf"); }],
+        ["Save as Word...", "", function () { exportChatAs("word"); }],
+        ["Open chats folder", "", function () { if (api) api.open_chats_folder().then(function (r) { if (r && r.status !== "Opened.") toast(r.status); }).catch(noop); }],
+        ["-"],
+        ["Settings...", "Ctrl+,", function () { $("settingsBtn").click(); }],
+        ["-"],
+        ["Exit Atlas", "Alt+F4", function () { if (api) api.win_close().catch(noop); }]
+      ]],
+      ["Edit", [
+        ["Undo", "Ctrl+Z", function () { edit("undo"); }],
+        ["Redo", "Ctrl+Y", function () { edit("redo"); }],
+        ["-"],
+        ["Cut", "Ctrl+X", function () { edit("cut"); }],
+        ["Copy", "Ctrl+C", function () { edit("copy"); }],
+        ["Paste", "Ctrl+V", paste],
+        ["Select all", "Ctrl+A", function () { edit("selectAll"); }],
+        ["-"],
+        ["Search chats", "Ctrl+K", function () { $("searchChat").click(); }]
+      ]],
+      ["View", [
+        ["Show or hide chats", "Ctrl+B", function () { $("sbToggle").click(); }],
+        ["Show or hide preview", "", function () { var t = $("paneToggle"); if (t) t.click(); }],
+        ["Side chat", "Ctrl+J", function () { if (sp && !sp.hidden) sideClose(); else sideOpen(); }],
+        ["-"],
+        ["Zoom in", "Ctrl+=", function () { zoomBy(1); }],
+        ["Zoom out", "Ctrl+-", function () { zoomBy(-1); }],
+        ["Actual size", "Ctrl+0", function () { setZoom(1, true); }],
+        ["-"],
+        ["Maximize or restore", "F11", function () { toggleMax(); }]
+      ]],
+      ["Help", [
+        ["Help and commands", "/help", function () { helpCard(); }],
+        ["Check for updates", "", function () { $("settingsBtn").click(); }],
+        ["-"],
+        ["About Atlas", "", about]
+      ]]
     ];
-    items.forEach(function (it) {
-      if (it[0] === "-") { var hr = document.createElement("div"); hr.className = "am-sep"; menu.appendChild(hr); return; }
+    var menu = document.createElement("div"); menu.id = "appMenu"; menu.setAttribute("role", "menu"); menu.setAttribute("aria-label", "Atlas menu"); menu.hidden = true;
+    var sub = document.createElement("div"); sub.id = "appSub"; sub.className = "am-subm"; sub.setAttribute("role", "menu"); sub.hidden = true;
+    var tops = [], subOf = -1, hoverT = 0;
+    function itemBtn(label, key) {
       var b = document.createElement("button"); b.type = "button"; b.setAttribute("role", "menuitem");
-      var l = document.createElement("span"); l.textContent = it[0]; b.appendChild(l);
-      if (it[1]) { var k = document.createElement("kbd"); k.textContent = it[1]; b.appendChild(k); }
-      b.addEventListener("click", function () { close(); it[2](); });
-      menu.appendChild(b);
+      var l = document.createElement("span"); l.textContent = label; b.appendChild(l);
+      if (key) { var k = document.createElement("kbd"); k.textContent = key; b.appendChild(k); }
+      return b;
+    }
+    MENUS.forEach(function (m, i) {
+      var b = itemBtn(m[0], ""); b.classList.add("am-top"); b.setAttribute("aria-haspopup", "menu"); b.setAttribute("aria-expanded", "false");
+      var ch = document.createElement("i"); ch.className = "am-chev"; ch.setAttribute("aria-hidden", "true"); b.appendChild(ch);
+      b.addEventListener("mouseenter", function () { clearTimeout(hoverT); hoverT = setTimeout(function () { openSub(i, false); }, 60); });
+      b.addEventListener("click", function () { openSub(i, true); });
+      tops.push(b); menu.appendChild(b);
     });
-    document.body.appendChild(menu);
-    function close() { menu.hidden = true; btn.setAttribute("aria-expanded", "false"); }
+    function openSub(i, focusFirst) {
+      if (menu.hidden) return;
+      if (subOf !== i) {
+        subOf = i; sub.textContent = "";
+        tops.forEach(function (t, j) { t.classList.toggle("on", j === i); t.setAttribute("aria-expanded", j === i ? "true" : "false"); });
+        MENUS[i][1].forEach(function (it) {
+          if (it[0] === "-") { var hr = document.createElement("div"); hr.className = "am-sep"; sub.appendChild(hr); return; }
+          var b = itemBtn(it[0], it[1]);
+          b.addEventListener("click", function () { closeAll(); it[2](); });
+          sub.appendChild(b);
+        });
+        sub.hidden = false;
+        var r = tops[i].getBoundingClientRect(), mr = menu.getBoundingClientRect(), w = sub.offsetWidth, h = sub.offsetHeight;
+        var left = mr.right + 4; if (left + w > window.innerWidth - 8) left = Math.max(8, mr.left - w - 4);
+        var top = Math.max(8, Math.min(r.top - 5, window.innerHeight - h - 8));
+        sub.style.left = left + "px"; sub.style.top = top + "px";
+      }
+      if (focusFirst) { var f = sub.querySelector("button"); if (f) f.focus(); }
+    }
+    function closeSub() { subOf = -1; sub.hidden = true; tops.forEach(function (t) { t.classList.remove("on"); t.setAttribute("aria-expanded", "false"); }); }
+    function closeAll() { closeSub(); menu.hidden = true; btn.setAttribute("aria-expanded", "false"); }
     function open() {
       var r = btn.getBoundingClientRect();
       menu.style.left = Math.max(8, r.left) + "px"; menu.style.top = (r.bottom + 6) + "px";
       menu.hidden = false; btn.setAttribute("aria-expanded", "true");
+      tops[0].focus();
     }
-    btn.addEventListener("mousedown", function (e) { e.stopPropagation(); }); // a click here must not drag the window
-    btn.addEventListener("click", function (e) { e.stopPropagation(); menu.hidden ? open() : close(); });
-    document.addEventListener("mousedown", function (e) { if (!menu.hidden && !menu.contains(e.target) && e.target !== btn) close(); });
-    document.addEventListener("keydown", function (e) { if (e.key === "Escape" && !menu.hidden) { close(); e.stopPropagation(); } }, true);
-    window.addEventListener("blur", close);
+    function moveIn(list, d) {
+      var items = Array.prototype.slice.call(list.querySelectorAll("button")), i = items.indexOf(document.activeElement);
+      if (items.length) items[(i + d + items.length) % items.length].focus();
+    }
+    menu.addEventListener("keydown", function (e) {
+      var i = tops.indexOf(document.activeElement);
+      if (e.key === "ArrowDown") { e.preventDefault(); moveIn(menu, 1); }
+      else if (e.key === "ArrowUp") { e.preventDefault(); moveIn(menu, -1); }
+      else if ((e.key === "ArrowRight" || e.key === "Enter" || e.key === " ") && i >= 0) { e.preventDefault(); openSub(i, true); }
+    });
+    sub.addEventListener("keydown", function (e) {
+      if (e.key === "ArrowDown") { e.preventDefault(); moveIn(sub, 1); }
+      else if (e.key === "ArrowUp") { e.preventDefault(); moveIn(sub, -1); }
+      else if (e.key === "ArrowLeft") { e.preventDefault(); var t = tops[subOf]; closeSub(); if (t) t.focus(); }
+    });
+    sub.addEventListener("mouseenter", function () { clearTimeout(hoverT); });
+    document.body.appendChild(menu); document.body.appendChild(sub);
+    btn.addEventListener("mousedown", function (e) { e.stopPropagation(); lastFocus = document.activeElement; }); // a click here must not drag the window
+    btn.addEventListener("click", function (e) { e.stopPropagation(); menu.hidden ? open() : closeAll(); });
+    document.addEventListener("mousedown", function (e) {
+      if (!menu.hidden && !menu.contains(e.target) && !sub.contains(e.target) && !btn.contains(e.target)) closeAll();
+    });
+    document.addEventListener("keydown", function (e) {
+      if (e.key === "Escape" && !menu.hidden) {
+        e.stopPropagation(); e.preventDefault();
+        if (!sub.hidden && sub.contains(document.activeElement)) { var t = tops[subOf]; closeSub(); if (t) t.focus(); }
+        else { closeAll(); btn.focus(); }
+        return;
+      }
+      /* the shortcuts shown in the menu */
+      if (!(e.ctrlKey || e.metaKey) || e.altKey || e.isComposing) return;
+      var k = (e.key || "").toLowerCase(), act = null;
+      if (k === "n" && !e.shiftKey) act = function () { $("newChat").click(); };
+      else if (k === "o" && !e.shiftKey) act = addFiles;
+      else if (k === "s" && !e.shiftKey) act = saveChat;
+      else if (k === ",") act = function () { $("settingsBtn").click(); };
+      else if (k === "=" || k === "+") act = function () { zoomBy(1); };
+      else if (k === "-" || k === "_") act = function () { zoomBy(-1); };
+      else if (k === "0") act = function () { setZoom(1, true); };
+      if (act) { e.preventDefault(); closeAll(); act(); }
+    }, true);
+    document.addEventListener("keydown", function (e) { if (e.key === "F11") { e.preventDefault(); toggleMax(); } });
+    window.addEventListener("blur", closeAll);
   })();
   $("splash").addEventListener("mousedown", dragWin); // the loading screen covers the title bar: it can still move the window
   document.querySelector("#sidebar .brand").addEventListener("mousedown", dragWin);
@@ -2445,6 +3439,13 @@
     if (started || !window.pywebview || !window.pywebview.api) return;
     started = true;
     api = window.pywebview.api;
+    if (api.cloud_only) api.cloud_only().then(function (c) { // this PC has no local helper: Atlas mode only
+      if (!c) return;
+      window.atlasCloud = true;
+      MODES = MODES.filter(function (m) { return m.id === "claude"; });
+      $("pills").innerHTML = ""; mode = "claude"; buildPills(); setMode(MODES[0]);
+      document.body.classList.add("cloud-only");
+    }).catch(noop);
     try { requestAnimationFrame(function () { setTimeout(function () { try { api.win_ready(); } catch (e) { /* ignore */ } }, 60); }); } catch (e) { /* ignore */ }
     api.get_version().then(function (v) { $("version").textContent = "v" + v; }).catch(noop);
     refreshSessions().then(function () {
@@ -2469,7 +3470,7 @@
     if (!api) { toast("One moment, still loading."); return; }
     newChat().then(freshStart); // the chat you leave keeps working in the background
   });
-  $("attachBtn").addEventListener("click", function () { $("fileIn").click(); });
+  $("attachBtn").addEventListener("click", function () { var fi = $("fileIn"); fi.removeAttribute("accept"); fi.click(); }); // any file
   $("fileIn").addEventListener("change", function () { addFiles($("fileIn").files); $("fileIn").value = ""; focusInputSoon(); });
   $("fileIn").addEventListener("cancel", focusInputSoon);
   document.addEventListener("paste", function (e) {
@@ -2477,7 +3478,8 @@
     if (files.length) { e.preventDefault(); addFiles(files); }
   });
   var dragDepth = 0;
-  function endDrag() { dragDepth = 0; document.body.classList.remove("drag"); }
+  function endDrag() { dragDepth = 0; document.body.classList.remove("drag"); pane.classList.remove("drop-on"); var z = $("pvDrop"); if (z) z.classList.remove("hot"); }
+  document.addEventListener("dragenter", function (e) { if (hasFiles(e)) dropOn(true); });
   document.addEventListener("dragenter", function (e) { if (!hasFiles(e)) return; e.preventDefault(); dragDepth++; document.body.classList.add("drag"); });
   document.addEventListener("dragover", function (e) { if (hasFiles(e)) e.preventDefault(); });
   document.addEventListener("dragleave", function (e) { if (hasFiles(e) && --dragDepth <= 0) endDrag(); });
@@ -2492,7 +3494,7 @@
     api.term_restart().then(function () { term.reset(); return api.term_start(term.cols, term.rows); }).catch(noop);
   });
   /* ---------- settings ---------- */
-  var DEFAULTS = { size: "normal", calm: false, enterSends: true, startMode: "claude" };
+  var DEFAULTS = { size: "normal", calm: false, enterSends: true, startMode: "claude", speak: false, notify: true };
   var settings = (function () {
     var o = {}, k;
     try { o = JSON.parse(localStorage.getItem("auraSettings") || "{}") || {}; } catch (e) { o = {}; }
@@ -2668,10 +3670,11 @@
     updPopShown = v;
     updPopHide();
     var p = document.createElement("div"); p.id = "updPop"; p.setAttribute("role", "status");
-    p.innerHTML = '<div class="up-ico" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 4v11M7 11l5 5 5-5M5 20h14"/></svg></div>' +
+    p.innerHTML = '' +
       '<div class="up-txt"><b>Update available</b><span>Atlas ' + (v === "new" ? "has a new version" : "v" + String(v).replace(/[^0-9a-zA-Z.\-]/g, "")) + ' is ready.</span></div>' +
       '<button type="button" class="up-go">Update now</button><button type="button" class="up-later" aria-label="Later">Later</button>';
     document.body.appendChild(p);
+    updAutoHide(p);
     p.querySelector(".up-go").addEventListener("click", function () {
       try { sessionStorage.setItem("updPopSeen", v); } catch (x) { /* ignore */ }
       updPopHide(); runUpdate();
@@ -2682,15 +3685,58 @@
     });
     requestAnimationFrame(function () { p.classList.add("show"); });
   }
+  /* A new version was downloaded quietly: it installs on close (or right away with "Restart now"). */
+  /* the card leaves by itself; it waits while the mouse is on it */
+  function updAutoHide(p) {
+    var t = 0;
+    function go() { t = setTimeout(function () { p.classList.remove("show"); setTimeout(function () { p.remove(); }, 300); }, 8000); }
+    p.addEventListener("mouseenter", function () { clearTimeout(t); });
+    p.addEventListener("mouseleave", go);
+    go();
+  }
+  function updCard(id, title, text, go, later, onGo) {
+    updPopHide();
+    var old = $("updPop"); if (old) old.remove();
+    var p = document.createElement("div"); p.id = "updPop"; p.setAttribute("role", "status"); p.className = id;
+    p.innerHTML = '' +
+      '<div class="up-txt"><b></b><span></span></div><button type="button" class="up-go"></button><button type="button" class="up-later"></button>';
+    p.querySelector("b").textContent = title; p.querySelector("span").textContent = text;
+    var g = p.querySelector(".up-go"), l = p.querySelector(".up-later");
+    g.textContent = go; g.hidden = !go; l.textContent = later || ""; l.hidden = !later;
+    g.addEventListener("click", function () { p.remove(); if (onGo) onGo(); });
+    l.addEventListener("click", function () { p.remove(); });
+    document.body.appendChild(p);
+    updAutoHide(p);
+    requestAnimationFrame(function () { p.classList.add("show"); });
+  }
+  var stagedShown = "";
+  function stagedPop(v) {
+    if (stagedShown === v || updBusy) return;
+    stagedShown = v;
+    updCard("staged", "Update ready", "Installs when you close Atlas", "Update now", "", function () {
+      if (guardBusy()) return;
+      api.update_install().then(function (r) {
+        if (!r || !r.ok) { runUpdate(); return; }
+        updPending = r.version || v; restartNow();
+      }).catch(noop);
+    });
+  }
   function quietCheck() {
     api.check_update().then(function (r) {
-      if (r && r.newer) { setUpdateBadge(r.version || "new"); updPop(r.version || "new"); }
+      if (!r || !r.newer || updPending) return;
+      var v = r.version || "new";
+      setUpdateBadge(v);
+      if (!api.update_stage) { updPop(v); return; }
+      return api.update_stage().then(function (st) { if (st && st.ok) stagedPop(st.version); else updPop(v); });
     }).catch(noop);
   }
 
   function startUpdateChecks(splashMs) {
     if (api.update_notice) api.update_notice().then(function (v) {
-      if (v) setTimeout(function () { toast("Updated to v" + v); }, splashMs);
+      if (!v) return;
+      setTimeout(function () {
+        updCard("news", "Updated to v" + v, "", "", "");
+      }, splashMs);
     }).catch(noop);
     setTimeout(function () { /* quiet check, never installs anything by itself */
       quietCheck();
@@ -2698,6 +3744,150 @@
     }, 5000);
   }
 
+  function paintMemory(box) { // Settings > Memory list with a remove button per fact
+    if (!box || !api || !api.memory_list) return;
+    api.memory_list().then(function (items) {
+      box.textContent = "";
+      if (!items || !items.length) {
+        var e = document.createElement("div"); e.className = "mem-empty"; e.textContent = "Nothing yet."; box.appendChild(e); return;
+      }
+      items.slice().reverse().forEach(function (it) {
+        var row = document.createElement("div"); row.className = "mem-row";
+        var t = document.createElement("span"); t.textContent = it.text;
+        var x = document.createElement("button"); x.type = "button"; x.className = "mem-x"; x.textContent = "×";
+        x.title = "Forget this"; x.setAttribute("aria-label", "Forget: " + it.text);
+        x.addEventListener("click", function () { api.memory_remove(it.id).then(function () { paintMemory(box); }).catch(noop); });
+        row.appendChild(t); row.appendChild(x); box.appendChild(row);
+      });
+    }).catch(noop);
+  }
+  function paintSched(box) { // Settings > Scheduled list: on/off + remove
+    if (!box || !api || !api.sched_list) return;
+    api.sched_list().then(function (items) {
+      box.textContent = "";
+      if (!items || !items.length) { var e = document.createElement("div"); e.className = "mem-empty"; e.textContent = "Nothing scheduled."; box.appendChild(e); return; }
+      items.forEach(function (it) {
+        var row = document.createElement("div"); row.className = "mem-row sch-row" + (it.on ? "" : " off");
+        var t = document.createElement("span");
+        var b = document.createElement("b"); b.textContent = it.desc;
+        var kind = it.act === "remind" ? "Reminder" : (it.mode === "claude" ? "Task with Atlas" : "Task (free)");
+        t.appendChild(b); t.appendChild(document.createTextNode(" · " + kind + ": " + it.text));
+        var sw = document.createElement("button"); sw.type = "button"; sw.className = "sw sch-sw"; sw.setAttribute("role", "switch");
+        sw.setAttribute("aria-checked", it.on ? "true" : "false"); sw.setAttribute("aria-label", "On: " + it.text);
+        sw.addEventListener("click", function () { api.sched_toggle(it.id, !it.on).then(function () { paintSched(box); }).catch(noop); });
+        var x = document.createElement("button"); x.type = "button"; x.className = "mem-x"; x.textContent = "×"; x.title = "Remove";
+        x.setAttribute("aria-label", "Remove: " + it.text);
+        x.addEventListener("click", function () { api.sched_remove(it.id).then(function () { paintSched(box); }).catch(noop); });
+        row.appendChild(t); row.appendChild(sw); row.appendChild(x); box.appendChild(row);
+      });
+    }).catch(noop);
+  }
+  window.auraNotify = function (title, text) { // reminders and scheduled tasks: a card that stays until closed
+    var box = document.getElementById("auraNotes");
+    if (!box) { box = document.createElement("div"); box.id = "auraNotes"; box.setAttribute("role", "status"); document.body.appendChild(box); }
+    var c = document.createElement("div"); c.className = "aura-note";
+    var h = document.createElement("b"); h.textContent = title;
+    var p = document.createElement("p"); p.textContent = text;
+    var x = document.createElement("button"); x.type = "button"; x.className = "mem-x"; x.textContent = "×"; x.setAttribute("aria-label", "Close");
+    x.addEventListener("click", function () { c.remove(); });
+    c.appendChild(x); c.appendChild(h); c.appendChild(p); box.appendChild(c);
+  };
+  window.auraRefreshChats = function () { try { refreshSessions(); } catch (e) { /* ignore */ } };
+  /* ---- Voice: mic button next to Send (recorded by Windows, written down by the local Whisper) ---- */
+  (function micSetup() {
+    var sb = document.getElementById("sendBtn"), ab = document.getElementById("attachBtn");
+    if (!sb || !sb.parentNode || document.getElementById("micBtn")) return;
+    var mic = document.createElement("button");
+    mic.id = "micBtn"; mic.type = "button"; mic.className = (ab && ab.className) || "round";
+    mic.title = "Talk (click, speak, click again)"; mic.setAttribute("aria-label", "Talk");
+    mic.innerHTML = '<svg class="mic-ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="11.5" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0"/><path d="M12 17.5V21M9 21h6"/></svg>' +
+      '<span class="mic-live" aria-hidden="true"><i class="mic-dot"></i><span class="mic-bars"><b></b><b></b><b></b><b></b><b></b></span><span class="mic-time">0:00</span></span>' +
+      '<span class="mic-spin" aria-hidden="true"></span>';
+    sb.parentNode.insertBefore(mic, sb);
+    var state = "idle", tick = 0, began = 0, bars = mic.querySelectorAll(".mic-bars b"), tm = mic.querySelector(".mic-time");
+    function live() { // timer + bars that follow the voice (gentle motion of their own when Windows gives no level)
+      var s = Math.floor((Date.now() - began) / 1000);
+      tm.textContent = Math.floor(s / 60) + ":" + ("0" + (s % 60)).slice(-2);
+      api.voice_level().then(function (lv) {
+        if (state !== "rec") return;
+        var t = Date.now() / 1000, base = (+lv || 0) / 100;
+        Array.prototype.forEach.call(bars, function (b, i) {
+          var wave = 0.28 + 0.22 * Math.sin(t * (4.2 + i * 1.3) + i * 1.7) + 0.12 * Math.sin(t * 9.1 + i);
+          b.style.transform = "scaleY(" + Math.min(1, Math.max(0.18, wave + base * (0.6 + 0.4 * Math.sin(i + t * 7)))).toFixed(3) + ")";
+        });
+      }).catch(noop);
+    }
+    function paint(s) {
+      state = s; mic.classList.toggle("rec", s === "rec"); mic.classList.toggle("wait", s === "wait");
+      clearInterval(tick);
+      if (s === "rec") { began = Date.now(); tm.textContent = "0:00"; tick = setInterval(live, 90); }
+      mic.title = s === "rec" ? "Listening... click to stop" : s === "wait" ? "Writing down what you said..." : "Talk (click, speak, click again)"; }
+    mic.addEventListener("click", function () {
+      if (!api || !api.voice_start) return;
+      if (state === "idle") {
+        speakStop();
+        api.voice_start().then(function (r) { if (r && r.ok) { paint("rec"); toast("Listening... click the mic again when you are done."); } else toast((r && r.status) || "No microphone."); }).catch(noop);
+      } else if (state === "rec") {
+        paint("wait");
+        api.voice_stop().then(function (r) {
+          paint("idle");
+          if (r && r.ok && r.text) {
+            input.value = (input.value.trim() ? input.value.replace(/\s*$/, " ") : "") + r.text;
+            input.dispatchEvent(new Event("input", { bubbles: true })); input.focus();
+          } else toast((r && r.status) || "I did not catch that. Try again.");
+        }).catch(function () { paint("idle"); toast("Could not turn your voice into text."); });
+      }
+    });
+    document.addEventListener("keydown", function (e) { if (e.key === "Escape" && state === "rec" && api) { api.voice_cancel(); paint("idle"); } });
+  })();
+  function openGallery() { // all pictures Atlas made, newest first; click = open in the Windows photo app
+    if (!api || !api.list_pictures || document.querySelector(".modal-back")) return;
+    ovSuspend();
+    var back = document.createElement("div"); back.className = "modal-back";
+    var card = document.createElement("div"); card.className = "modal settings gal";
+    card.setAttribute("role", "dialog"); card.setAttribute("aria-modal", "true"); card.setAttribute("aria-label", "Pictures");
+    card.innerHTML = '<div class="settings-head"><h3>Pictures</h3><button type="button" class="settings-x" aria-label="Close"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button></div>' +
+      '<div class="settings-body"><div class="gal-grid"><div class="mem-empty">Loading...</div></div></div>' +
+      '<div class="set-foot"><button type="button" class="set-btn" id="galFolder">Open folder</button><button type="button" class="set-btn" id="galDone">Done</button></div>';
+    back.appendChild(card); document.body.appendChild(back);
+    requestAnimationFrame(function () { back.classList.add("show"); });
+    function close() { back.remove(); document.removeEventListener("keydown", esc, true); try { ovResume(); } catch (e) { /* ignore */ } }
+    function esc(e) { if (e.key === "Escape") { e.stopPropagation(); close(); } }
+    document.addEventListener("keydown", esc, true);
+    back.addEventListener("click", function (e) { if (e.target === back) close(); });
+    card.querySelector(".settings-x").addEventListener("click", close);
+    card.querySelector("#galDone").addEventListener("click", close);
+    card.querySelector("#galFolder").addEventListener("click", function () { api.open_pictures_folder().catch(noop); });
+    api.list_pictures(300).then(function (list) {
+      var grid = card.querySelector(".gal-grid"); grid.textContent = "";
+      if (!list || !list.length) { var e = document.createElement("div"); e.className = "mem-empty"; e.textContent = "No pictures yet. Ask Atlas to draw something."; grid.appendChild(e); return; }
+      list.forEach(function (p) {
+        var b = document.createElement("button"); b.type = "button"; b.className = "gal-item"; b.title = p.name + " (click to open)";
+        var img = document.createElement("img"); img.loading = "lazy"; img.alt = p.name; img.src = p.url;
+        b.appendChild(img);
+        b.addEventListener("click", function () { api.open_media(p.path).catch(noop); });
+        grid.appendChild(b);
+      });
+    }).catch(noop);
+  }
+  function paintUsage(box, u) { // Settings > Usage: free work on this PC vs Claude
+    if (!box) return;
+    box.textContent = "";
+    if (!u || !u.month) { box.textContent = "No usage counted yet."; return; }
+    function fmtTok(n) { n = +n || 0; return n >= 1e6 ? (n / 1e6).toFixed(1) + "M" : n >= 1e3 ? Math.round(n / 1e3) + "k" : String(n); }
+    function tile(big, label, cls) {
+      var d = document.createElement("div"); d.className = "use-tile " + (cls || "");
+      var b = document.createElement("b"); b.textContent = big;
+      var s = document.createElement("small"); s.textContent = label;
+      d.appendChild(b); d.appendChild(s); box.appendChild(d);
+    }
+    var m = u.month, all = u.total || m, n = (m.local || 0) + (m.claude || 0);
+    var pct = n ? Math.round(100 * (m.local || 0) / n) : 0;
+    tile(String(m.local || 0), "free on this PC this month (" + fmtTok(m.local_tokens) + " tokens)", "free");
+    tile(String(m.claude || 0), "with Claude this month (" + fmtTok(m.claude_tokens) + " tokens)", "paid");
+    tile("$" + (+m.cost || 0).toFixed(2), "Claude's work at API prices this month (your plan may cover it)", "");
+    tile(pct + "%", "of tasks done free this month. All time: " + (all.local || 0) + " free, " + (all.claude || 0) + " with Claude", "");
+  }
   function openSettings() {
     if (document.querySelector(".modal-back")) return;
     ovSuspend();
@@ -2716,12 +3906,28 @@
         '<div class="set-row"><div class="t"><b>Calm effects</b><small>Turns off the glitch and flicker animations.</small></div><button type="button" class="sw" id="setCalm" role="switch" aria-label="Calm effects"></button></div></section>' +
       '<section class="set-sec"><h4>Chat</h4>' +
         '<div class="set-row"><div class="t"><b>Enter sends the message</b><small>Off: Enter makes a new line and Ctrl+Enter sends.</small></div><button type="button" class="sw" id="setEnter" role="switch" aria-label="Enter sends the message"></button></div>' +
+        '<div class="set-row"><div class="t"><b>Read answers aloud</b><small>Atlas speaks every new answer. The speaker button on an answer works any time.</small></div><button type="button" class="sw" id="setSpeak" role="switch" aria-label="Read answers aloud"></button></div>' +
+        '<div class="set-row"><div class="t"><b>Notify me when Atlas finishes</b><small>A Windows notification when a task is done while Atlas is in the background. Click it to open the chat.</small></div><button type="button" class="sw" id="setNotify" role="switch" aria-label="Notify me when Atlas finishes"></button></div>' +
         '<div class="set-row"><div class="t"><b>Start Atlas in mode</b><small>The mode that is picked when Atlas opens.</small></div><select class="set-select" id="setMode" aria-label="Start mode"></select></div></section>' +
+      '<section class="set-sec"><h4>Memory</h4><p class="mem-note">What Atlas remembers about you in every chat. Tell Atlas “remember …” or add it here.</p>' +
+        '<div class="mem-list" id="setMem"></div>' +
+        '<form class="mem-add" id="setMemForm"><input type="text" id="setMemIn" maxlength="300" placeholder="e.g. I like short answers" aria-label="Add a memory"><button type="submit" class="set-btn">Add</button></form>' +
+        '<div class="set-row"><div class="t"><b>Forget everything</b><small>Atlas forgets all of the above.</small></div><button type="button" class="set-btn danger" id="setMemWipe">Forget</button></div></section>' +
+      '<section class="set-sec"><h4>Scheduled</h4><p class="mem-note">Reminders and tasks Atlas runs by itself while it is open. You can also just ask: “every morning at 8 tidy my Downloads”.</p>' +
+        '<div class="mem-list" id="setSched"></div>' +
+        '<form class="sch-add" id="setSchForm"><input type="text" id="schText" maxlength="500" placeholder="What to do or remind you of" aria-label="What to do">' +
+        '<select id="schAct" aria-label="Kind"><option value="remind">Remind me</option><option value="local">Run it (free)</option><option value="claude">Run it with Atlas</option></select>' +
+        '<select id="schRep" aria-label="When"><option value="once">Once at</option><option value="daily">Every day at</option><option value="weekly">Every week on</option><option value="every">Every … minutes</option></select>' +
+        '<select id="schDay" aria-label="Day" hidden><option value="0">Monday</option><option value="1">Tuesday</option><option value="2">Wednesday</option><option value="3">Thursday</option><option value="4">Friday</option><option value="5">Saturday</option><option value="6">Sunday</option></select>' +
+        '<input type="time" id="schTime" value="08:00" aria-label="Time"><input type="number" id="schMin" min="1" value="60" aria-label="Minutes" hidden>' +
+        '<button type="submit" class="set-btn">Add</button></form></section>' +
+      '<section class="set-sec"><h4>Usage</h4><div class="use-grid" id="setUse"><span class="use-wait">Counting...</span></div></section>' +
       '<section class="set-sec"><h4>Your chats</h4>' +
         '<div class="set-row"><div class="t"><b>Save this chat as a file</b><small>A plain text file you can keep or send.</small></div><button type="button" class="set-btn" id="setExport">Save</button></div>' +
         '<div class="set-row"><div class="t"><b>Open the chats folder</b><small>Where Atlas keeps your chats on this PC.</small></div><button type="button" class="set-btn" id="setFolder">Open</button></div>' +
         '<div class="set-row"><div class="t"><b>Delete all chats</b><small>Removes every chat. This can’t be undone.</small></div><button type="button" class="set-btn danger" id="setWipe">Delete all</button></div></section>' +
       '<section class="set-sec"><h4>Shortcuts</h4><div class="keys">' +
+        '<kbd id="setHotKey">Alt+Space</kbd><span>Open Atlas from anywhere in Windows (again = hide)</span>' +
         '<kbd>Ctrl+B</kbd><span>Show or hide the chat list</span><kbd>Esc</kbd><span>Stop Atlas while it is answering</span>' +
         '<kbd>Enter</kbd><span>Send (or new line, see above)</span><kbd>Shift+Enter</kbd><span>New line</span></div></section>' +
       '<section class="set-sec"><h4>About</h4><p class="set-about">Atlas — your personal assistant, built by Amar &amp; Arry.</p></section>' +
@@ -2731,6 +3937,30 @@
     var q = function (id) { return card.querySelector("#" + id); };
 
     if (api) api.get_version().then(function (v) { q("setVer").textContent = "v" + v; }).catch(noop);
+    paintMemory(q("setMem"));
+    paintSched(q("setSched"));
+    function schPaintForm() { var r = q("schRep").value; q("schDay").hidden = r !== "weekly"; q("schTime").hidden = r === "every"; q("schMin").hidden = r !== "every"; }
+    q("schRep").addEventListener("change", schPaintForm);
+    q("setSchForm").addEventListener("submit", function (ev) {
+      ev.preventDefault();
+      var a = q("schAct").value;
+      var spec = { text: q("schText").value.trim(), act: a === "remind" ? "remind" : "task", mode: a === "claude" ? "claude" : "local",
+        repeat: q("schRep").value, time: q("schTime").value, day: +q("schDay").value, minutes: +q("schMin").value };
+      if (!spec.text) { q("schText").focus(); return; }
+      api.sched_add(spec).then(function (r) { toast((r && r.status) || "Could not schedule that."); if (r && r.ok) { q("schText").value = ""; paintSched(q("setSched")); } }).catch(noop);
+    });
+    if (api && api.hotkey_name) api.hotkey_name().then(function (n) { if (n) q("setHotKey").textContent = n; }).catch(noop);
+    q("setMemForm").addEventListener("submit", function (ev) {
+      ev.preventDefault();
+      var inp = q("setMemIn"), v = inp.value.trim();
+      if (!v || !api) return;
+      api.memory_add(v).then(function () { inp.value = ""; paintMemory(q("setMem")); }).catch(noop);
+    });
+    q("setMemWipe").addEventListener("click", function () {
+      if (!api || !window.confirm("Forget everything Atlas remembers about you?")) return;
+      api.memory_clear().then(function () { paintMemory(q("setMem")); toast("Atlas forgot everything."); }).catch(noop);
+    });
+    if (api && api.usage_stats) api.usage_stats().then(function (u) { paintUsage(q("setUse"), u); }).catch(noop);
     q("setUpBtn").addEventListener("click", function () { checkForUpdates(q("setUpBtn"), q("setUpNote")); });
     paintUpdateRow(q("setUpBtn"), q("setUpNote"));
 
@@ -2747,7 +3977,7 @@
       b.addEventListener("click", function () { settings[key] = !settings[key]; saveSettings(); applySettings(); paint(); });
       paint();
     }
-    toggle("setCalm", "calm"); toggle("setEnter", "enterSends"); paintSeg();
+    toggle("setCalm", "calm"); toggle("setEnter", "enterSends"); toggle("setSpeak", "speak"); toggle("setNotify", "notify"); paintSeg();
     var sel = q("setMode");
     MODES.forEach(function (m) { var o = document.createElement("option"); o.value = m.id; o.textContent = m.label; sel.appendChild(o); });
     sel.value = settings.startMode;
